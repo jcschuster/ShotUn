@@ -106,13 +106,33 @@ defmodule ShotUn.Fragment do
   end
 
   @doc """
-  Returns `true` when every right-hand side is ground and every type in
-  the problem has order at most 2 (Huet's second-order fragment).
+  Returns `true` when every right-hand side is ground, every type in the
+  problem has order at most 2, and every free variable takes arguments of
+  base type only (Huet's second-order fragment).
+
+  The last condition is what "second order" means in Huet and Lang's
+  counting, where a base type has order 1: a variable of type
+  `(i → i) → i → i` has order 2 in the counting of `type_order/1` but is a
+  third-order variable there, and second-order matching is not meant for it
+  (on Church numeral problems such as `X (λw. X s w) z = s⁴⁹ z` its search
+  does not end).
   """
   @spec matching_problem?([term_pair()]) :: boolean()
   def matching_problem?(pairs) when is_list(pairs) do
     Enum.all?(pairs, fn {l, r} ->
-      ground?(r) and bounded_order?(l, 2) and bounded_order?(r, 2)
+      ground?(r) and bounded_order?(l, 2) and bounded_order?(r, 2) and
+        base_type_arguments?(l)
+    end)
+  end
+
+  @doc """
+  Returns `true` when every free variable of the term takes arguments of
+  base type only.
+  """
+  @spec base_type_arguments?(Term.term_id()) :: boolean()
+  def base_type_arguments?(term_id) when is_integer(term_id) do
+    Enum.all?(TF.get_term!(term_id).fvars, fn %Declaration{type: %Type{args: args}} ->
+      Enum.all?(args, &match?(%Type{args: []}, &1))
     end)
   end
 end

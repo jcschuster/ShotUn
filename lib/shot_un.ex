@@ -27,6 +27,27 @@ defmodule ShotUn do
   See `ShotUn.Pattern`, `ShotUn.Matching` and `ShotUn.Fragment` for
   details on the individual algorithms and the fragment classifiers.
 
+  ## Pre-unification
+
+  What needs no choice is done first: rigid-rigid pairs are decomposed, a
+  variable is bound to a term it does not occur in, and pairs with a
+  variable at a head are postponed. The search branches only when nothing
+  else is left, and then on the oldest flex-rigid pair (imitation before
+  the projections). Three clashes are found without search, each because
+  no instance can make the two sides equal:
+
+    * `X = t` where `X` occurs in `t` without arguments and below rigid
+      heads only (an occurrence below another variable, or an applied one,
+      is no clash: `X = f (F X)` is solvable);
+    * a flex-rigid pair `λx̄. X s̄ = λx̄. h t̄` whose rigid side keeps, below
+      rigid heads only, one of the `x̄` that occurs nowhere in `s̄`;
+    * the usual clashes of rigid heads and of types.
+
+  The depth of `unify/3` bounds the number of imitation and projection
+  bindings on a branch (a state at depth 0 yields no solution). The stream
+  does not say whether a branch was given up at the bound;
+  `unify_deepening/2` does, and it chooses the bound itself.
+
   ## Visualisation
 
   Every public entry point accepts a `vis: true` option that wraps the
@@ -39,8 +60,10 @@ defmodule ShotUn do
   returns) so that the trace is complete.
   """
 
+  import Bitwise
+
   alias ShotDs.Util.Formatter
-  alias ShotDs.Data.{Substitution, Term}
+  alias ShotDs.Data.{Declaration, Substitution, Term}
   alias ShotDs.Stt.TermFactory, as: TF
   alias ShotDs.Stt.Semantics
   alias ShotUn.{Bindings, Fragment, Internal, Matching, Pattern, Tracer, UnifSolution}
@@ -49,17 +72,34 @@ defmodule ShotUn do
   @typep search_state :: %{
            pairs: [term_pair()],
            substs: [Substitution.t()],
-           flex: [term_pair()],
+           postponed: [term_pair()],
            depth: non_neg_integer(),
+           exact?: boolean(),
            trace_id: non_neg_integer() | nil
          }
   @typep step_t ::
            :fail
+           | :cut
            | {:solution, UnifSolution.t()}
            | {:branch, [search_state()]}
            | {:next, search_state()}
 
   @type strategy :: :pre_unification | :auto | :pattern | :matching
+
+  @typedoc """
+  How a search of `unify_deepening/2` ended:
+
+    * `:complete` — the search space was exhausted and no branch was given
+      up at the depth bound: the solutions are all pre-unifiers, and an
+      empty list means that the problem is not unifiable;
+    * `:limit_reached` — the search stopped after `:limit` solutions;
+    * `:depth_exceeded` — branches were given up at `:max_depth`;
+    * `:timed_out` — the `:timeout` expired.
+  """
+  @type status :: :complete | :limit_reached | :depth_exceeded | :timed_out
+
+  @first_depth 6
+  @max_depth 4096
 
   @doc """
   Solves a higher-order unification problem.
@@ -97,6 +137,66 @@ defmodule ShotUn do
       end
 
     dispatch(resolved, term_pairs, depth, vis?)
+  end
+
+  @doc """
+  Pre-unification with a depth bound that grows: the search of `unify/3`
+  is run with the bounds #{@first_depth}, #{2 * @first_depth}, #{4 * @first_depth}, … until it ends without
+  having given up a branch at the bound, has found `:limit` solutions, runs
+  out of time, or has been run with `:max_depth`.
+
+  A unifier that takes many bindings is found without a bound guessed for
+  it, and one that takes few is found before the search goes deep
+  elsewhere. Each round starts anew; a round with a larger bound finds
+  what a smaller one found, so the solutions returned are those of the
+  last round, in its order.
+
+  Unlike `unify/3` this is eager and says how the search ended: it returns
+  `{status, solutions}`, see `t:status/0`. `opts` accepts:
+
+    * `:first_depth` — the first bound. Defaults to #{@first_depth}.
+    * `:max_depth` — the largest bound tried. Defaults to #{@max_depth}. With
+      `first_depth: d, max_depth: d` there is a single round, which is the
+      search of `unify(pairs, d)` together with its status.
+    * `:limit` — the number of solutions after which the search stops.
+      Defaults to `:infinity`.
+    * `:timeout` — milliseconds after which the search stops; it then
+      returns the solutions of the round it was in or of the one before,
+      whichever are more. Defaults to `:infinity`.
+    * `:vis` — when `true`, returns `{{status, solutions}, trace}` with
+      the trace of the last round.
+
+  A problem whose search has no end, such as one with infinitely many
+  pre-unifiers, needs a `:limit` or a `:timeout`.
+  """
+  @spec unify_deepening([term_pair()] | term_pair(), keyword()) ::
+          {status(), [UnifSolution.t()]}
+          | {{status(), [UnifSolution.t()]}, ShotUn.Trace.t()}
+  def unify_deepening(term_pairs, opts \\ [])
+
+  def unify_deepening({t1, t2} = pair, opts) when is_integer(t1) and is_integer(t2),
+    do: unify_deepening([pair], opts)
+
+  def unify_deepening(term_pairs, opts) when is_list(term_pairs) do
+    opts =
+      Keyword.validate!(opts,
+        first_depth: @first_depth,
+        max_depth: @max_depth,
+        limit: :infinity,
+        timeout: :infinity,
+        vis: false
+      )
+
+    max_depth = Keyword.fetch!(opts, :max_depth)
+
+    bounds = %{
+      max_depth: max_depth,
+      limit: Keyword.fetch!(opts, :limit),
+      deadline: deadline(Keyword.fetch!(opts, :timeout)),
+      vis?: Keyword.fetch!(opts, :vis)
+    }
+
+    deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds)
   end
 
   @doc """
@@ -169,8 +269,7 @@ defmodule ShotUn do
 
     try do
       solutions = pre_unification(pairs, depth) |> Enum.to_list()
-      trace = :pre_unification |> Tracer.collect() |> ShotUn.Trace.prune_to_solutions()
-      {Stream.concat([solutions]), trace}
+      {Stream.concat([solutions]), collect_trace()}
     after
       Tracer.stop()
     end
@@ -184,55 +283,141 @@ defmodule ShotUn do
     Stream.resource(
       fn ->
         TF.start_scratchpad()
-
-        initial_scope =
-          for {l_id, r_id} <- term_pairs,
-              id <- [l_id, r_id],
-              fvar <- TF.get_term!(id).fvars,
-              into: MapSet.new(),
-              do: fvar
-
-        root_id =
-          Tracer.record(nil, fn ->
-            %{
-              kind: :start,
-              rule: :init,
-              pairs: Tracer.format_pairs(term_pairs),
-              substs: [],
-              flex: [],
-              depth: depth
-            }
-          end)
-
-        initial_state = %{
-          pairs: term_pairs,
-          substs: [],
-          flex: [],
-          depth: depth,
-          trace_id: root_id
-        }
-
-        {[initial_state], initial_scope}
+        initial_search(term_pairs, depth, false)
       end,
-      fn
-        {[], _scope} = acc ->
-          {:halt, acc}
+      fn {stack, scope} = acc ->
+        case explore_branch(stack, false, :infinity) do
+          {:solution, raw_solution, new_stack, _cut?} ->
+            {[finish_solution(raw_solution, scope)], {new_stack, scope}}
 
-        {[current | remaining], scope} = acc ->
-          case explore_branch([current | remaining]) do
-            nil ->
-              {:halt, acc}
-
-            {raw_solution, new_stack} ->
-              cleaned_solution = clean_solution(raw_solution, scope)
-              committed_solution = commit_solution(cleaned_solution)
-              {[committed_solution], {new_stack, scope}}
-          end
+          {:done, _cut?} ->
+            {:halt, acc}
+        end
       end,
       fn _acc ->
         TF.stop_scratchpad()
       end
     )
+  end
+
+  # The stack with the initial state, and the free variables of the problem:
+  # a solution is restricted to these. `exact?` says whether the search has
+  # to tell a branch given up at the depth bound from one that fails.
+  defp initial_search(term_pairs, depth, exact?) do
+    initial_scope =
+      for {l_id, r_id} <- term_pairs,
+          id <- [l_id, r_id],
+          fvar <- TF.get_term!(id).fvars,
+          into: MapSet.new(),
+          do: fvar
+
+    root_id =
+      Tracer.record(nil, fn ->
+        %{
+          kind: :start,
+          rule: :init,
+          pairs: Tracer.format_pairs(term_pairs),
+          substs: [],
+          flex: [],
+          depth: depth
+        }
+      end)
+
+    initial_state = %{
+      pairs: term_pairs,
+      substs: [],
+      postponed: [],
+      depth: depth,
+      exact?: exact?,
+      trace_id: root_id
+    }
+
+    {[initial_state], initial_scope}
+  end
+
+  defp finish_solution(raw_solution, scope),
+    do: raw_solution |> clean_solution(scope) |> commit_solution()
+
+  ##############################################################################
+  # GROWING DEPTH BOUND
+  ##############################################################################
+
+  defp deadline(:infinity), do: :infinity
+  defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  defp expired?(:infinity), do: false
+  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
+  # `before` is the round with the bound before `depth`, or `nil`.
+  defp deepen(term_pairs, depth, before, bounds) do
+    round = bounded_round(term_pairs, depth, bounds)
+
+    case round do
+      {{:depth_exceeded, _solutions}, _trace} when depth < bounds.max_depth ->
+        deepen(term_pairs, min(max(2 * depth, 1), bounds.max_depth), round, bounds)
+
+      {{:timed_out, solutions}, _trace} ->
+        with_trace(more_solutions(before, solutions) || round, bounds)
+
+      _ended ->
+        with_trace(round, bounds)
+    end
+  end
+
+  defp more_solutions({{_status, earlier}, trace}, solutions)
+       when length(earlier) > length(solutions),
+       do: {{:timed_out, earlier}, trace}
+
+  defp more_solutions(_before, _solutions), do: nil
+
+  defp with_trace({result, _trace}, %{vis?: false}), do: result
+  defp with_trace(round, %{vis?: true}), do: round
+
+  # One search with the bound `depth`: its status, its solutions and, under
+  # `vis: true`, its trace.
+  defp bounded_round(term_pairs, depth, %{vis?: vis?} = bounds) do
+    if vis?, do: Tracer.start()
+    TF.start_scratchpad()
+
+    try do
+      {stack, scope} = initial_search(term_pairs, depth, true)
+      result = collect_solutions(stack, scope, false, [], bounds)
+      {result, if(vis?, do: collect_trace())}
+    after
+      TF.stop_scratchpad()
+      if vis?, do: Tracer.stop()
+    end
+  end
+
+  defp collect_trace,
+    do: :pre_unification |> Tracer.collect() |> ShotUn.Trace.prune_to_solutions()
+
+  # `cut?` says whether a branch was given up at the depth bound, `found`
+  # holds the solutions so far, the latest first.
+  defp collect_solutions([], _scope, false, found, _bounds),
+    do: {:complete, Enum.reverse(found)}
+
+  # Enough solutions end the search, whatever the last branch did: the next
+  # round would only find them again.
+  defp collect_solutions(_stack, _scope, _cut?, found, %{limit: limit})
+       when is_integer(limit) and length(found) >= limit,
+       do: {:limit_reached, Enum.reverse(found)}
+
+  defp collect_solutions([], _scope, true, found, _bounds),
+    do: {:depth_exceeded, Enum.reverse(found)}
+
+  defp collect_solutions(stack, scope, cut?, found, bounds) do
+    case explore_branch(stack, cut?, bounds.deadline) do
+      {:solution, raw_solution, new_stack, cut?} ->
+        found = [finish_solution(raw_solution, scope) | found]
+        collect_solutions(new_stack, scope, cut?, found, bounds)
+
+      {:done, cut?} ->
+        collect_solutions([], scope, cut?, found, bounds)
+
+      :timeout ->
+        {:timed_out, Enum.reverse(found)}
+    end
   end
 
   defp clean_solution(%{substitutions: substs, flex_pairs: flex}, initial_scope) do
@@ -267,67 +452,123 @@ defmodule ShotUn do
   # MAIN UNIFICATION LOGIC
   ##############################################################################
 
-  @spec explore_branch([search_state()]) :: {UnifSolution.t(), [search_state()]} | nil
-  defp explore_branch([]), do: nil
+  # `cut?` records whether a branch was given up at the depth bound; without
+  # that, the end of the search means that there are no further solutions.
+  @spec explore_branch([search_state()], boolean(), :infinity | integer()) ::
+          {:solution, UnifSolution.t(), [search_state()], boolean()}
+          | {:done, boolean()}
+          | :timeout
+  defp explore_branch([], cut?, _deadline), do: {:done, cut?}
 
-  defp explore_branch([current | remaining]) do
-    case step(current) do
-      :fail ->
-        explore_branch(remaining)
+  defp explore_branch([current | remaining], cut?, deadline) do
+    if expired?(deadline) do
+      :timeout
+    else
+      case step(current) do
+        :fail ->
+          explore_branch(remaining, cut?, deadline)
 
-      {:solution, solution} ->
-        {solution, remaining}
+        :cut ->
+          explore_branch(remaining, true, deadline)
 
-      {:branch, new_branches} ->
-        explore_branch(new_branches ++ remaining)
+        {:solution, solution} ->
+          {:solution, solution, remaining, cut?}
 
-      {:next, updated_state} ->
-        explore_branch([updated_state | remaining])
+        {:branch, new_branches} ->
+          explore_branch(new_branches ++ remaining, cut?, deadline)
+
+        {:next, updated_state} ->
+          explore_branch([updated_state | remaining], cut?, deadline)
+      end
     end
   end
 
   @spec step(search_state()) :: step_t()
-  defp step(%{depth: 0, trace_id: parent}) do
-    _ = Tracer.record_fail(parent, :depth_exhausted)
-    :fail
-  end
+  # A state at depth 0 yields no solution and does not branch. Where the
+  # status of the search is asked for it is still simplified, so that a
+  # clash there is a failure and not a branch given up; the stream of
+  # `unify/3` has no use for the difference.
+  defp step(%{depth: 0, exact?: false} = state), do: cut(state)
 
-  defp step(%{pairs: [], substs: substs, flex: flex, trace_id: parent}) do
-    _ =
-      Tracer.record(parent, fn ->
-        %{
-          kind: :solution,
-          rule: :solved,
-          substs: Tracer.format_substs(substs),
-          flex: Tracer.format_pairs(flex)
-        }
-      end)
+  # No pair is left to simplify. The pairs with a variable at a head were put
+  # aside; a binding made since may have turned some of them into pairs
+  # between rigid terms, and these come first. Then the search branches on
+  # the oldest flex-rigid pair, and if there is none, the flex-flex pairs
+  # are returned with the substitutions.
+  defp step(%{pairs: [], postponed: postponed} = state) do
+    case classify_postponed(postponed) do
+      {[], [], flex_flex} ->
+        solved(state, flex_flex)
 
-    {:solution, %UnifSolution{substitutions: substs, flex_pairs: flex}}
+      {[], flex_rigid, _flex_flex} ->
+        oldest = List.last(flex_rigid)
+        resume(oldest, %{state | postponed: List.delete(postponed, oldest)})
+
+      {rigid, _flex_rigid, _flex_flex} ->
+        {:next, %{state | pairs: Enum.reverse(rigid), postponed: postponed -- rigid}}
+    end
   end
 
   defp step(%{pairs: [{left_id, right_id} | rest]} = state) do
     if left_id == right_id do
-      new_id =
-        Tracer.record(state.trace_id, fn ->
-          %{
-            kind: :step,
-            rule: :trivial,
-            pairs: Tracer.format_pairs(rest),
-            substs: Tracer.format_substs(state.substs),
-            flex: Tracer.format_pairs(state.flex),
-            depth: state.depth,
-            note: Tracer.format_term(left_id)
-          }
-        end)
-
-      {:next, %{state | pairs: rest, trace_id: new_id}}
+      {:next,
+       record_step(:trivial, %{state | pairs: rest}, fn -> Tracer.format_term(left_id) end)}
     else
       left = TF.get_term!(left_id)
       right = TF.get_term!(right_id)
 
       evaluate_pair(left, right, state, rest)
     end
+  end
+
+  # The bindings made since a flex-rigid pair was postponed may allow to
+  # solve it without a choice; otherwise the search branches on it.
+  defp resume({l_id, r_id}, state) do
+    {flex, rigid} =
+      case TF.get_term!(l_id) do
+        %Term{head: %{kind: :fv}} = left -> {left, TF.get_term!(r_id)}
+        right -> {TF.get_term!(r_id), right}
+      end
+
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, []),
+         do: branch({flex.id, rigid.id}, state)
+  end
+
+  defp solved(%{depth: 0} = state, _flex_flex), do: cut(state)
+
+  defp solved(%{substs: substs, trace_id: parent}, flex_flex) do
+    _ =
+      Tracer.record(parent, fn ->
+        %{
+          kind: :solution,
+          rule: :solved,
+          substs: Tracer.format_substs(substs),
+          flex: Tracer.format_pairs(flex_flex)
+        }
+      end)
+
+    {:solution, %UnifSolution{substitutions: substs, flex_pairs: flex_flex}}
+  end
+
+  defp cut(%{trace_id: parent}) do
+    _ = Tracer.record_fail(parent, :depth_exhausted)
+    :cut
+  end
+
+  # Splits the postponed pairs, under the bindings made so far, into those
+  # between rigid terms, the flex-rigid and the flex-flex ones; each list
+  # keeps the order (the latest first). A pair that a binding has made
+  # trivial is dropped.
+  defp classify_postponed(postponed) do
+    List.foldr(postponed, {[], [], []}, fn {l_id, r_id} = pair, {rigid, flex_rigid, flex_flex} ->
+      case {l_id == r_id, TF.get_term!(l_id).head.kind, TF.get_term!(r_id).head.kind} do
+        {true, _, _} -> {rigid, flex_rigid, flex_flex}
+        {false, :fv, :fv} -> {rigid, flex_rigid, [pair | flex_flex]}
+        {false, :fv, _} -> {rigid, [pair | flex_rigid], flex_flex}
+        {false, _, :fv} -> {rigid, [pair | flex_rigid], flex_flex}
+        {false, _, _} -> {[pair | rigid], flex_rigid, flex_flex}
+      end
+    end)
   end
 
   @spec evaluate_pair(Term.t(), Term.t(), search_state(), [term_pair()]) :: step_t()
@@ -346,7 +587,8 @@ defmodule ShotUn do
        ) do
     case Internal.decompose(left, right) do
       {:ok, new_pairs} ->
-        record_step_next(:decompose_const, new_pairs ++ rest, state, Formatter.format!(c))
+        {:next,
+         record_step(:decompose_const, %{state | pairs: new_pairs ++ rest}, Formatter.format!(c))}
 
       :error ->
         fail(state, :no_decompose, "head=#{Formatter.format!(c)}")
@@ -362,8 +604,11 @@ defmodule ShotUn do
        ) do
     if Internal.same_bound_slot?(left, left_head, right, right_head) do
       case Internal.decompose(left, right) do
-        {:ok, new_pairs} -> record_step_next(:decompose_bv, new_pairs ++ rest, state, nil)
-        :error -> fail(state, :no_decompose)
+        {:ok, new_pairs} ->
+          {:next, record_step(:decompose_bv, %{state | pairs: new_pairs ++ rest}, nil)}
+
+        :error ->
+          fail(state, :no_decompose)
       end
     else
       fail(state, :rigid_clash, "different bound-variable slots")
@@ -371,67 +616,25 @@ defmodule ShotUn do
   end
 
   # Case: flex-flex
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-    new_flex = [{l_id, r_id} | state.flex]
-
-    new_id =
-      Tracer.record(state.trace_id, fn ->
-        %{
-          kind: :step,
-          rule: :flex_flex,
-          pairs: Tracer.format_pairs(rest),
-          substs: Tracer.format_substs(state.substs),
-          flex: Tracer.format_pairs(new_flex),
-          depth: state.depth,
-          note: "deferred " <> Tracer.format_term(l_id) <> " =? " <> Tracer.format_term(r_id)
-        }
-      end)
-
-    {:next, %{state | pairs: rest, flex: new_flex, trace_id: new_id}}
-  end
-
-  # Case: bind left
   defp evaluate_pair(
-         %Term{head: %{kind: :fv} = var, args: [], bvars: []},
-         right,
+         %Term{head: %{kind: :fv}} = left,
+         %Term{head: %{kind: :fv}} = right,
          state,
          rest
        ),
-       do: bind(var, right, state, rest)
+       do: postpone(:flex_flex, {left.id, right.id}, state, rest)
 
-  # Case: bind right
-  defp evaluate_pair(
-         left,
-         %Term{head: %{kind: :fv} = var, args: [], bvars: []},
-         state,
-         rest
-       ),
-       do: bind(var, left, state, rest)
-
-  # Case: flex-rigid
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :co}}, state, rest),
-    do: do_bindings([:imitation, :projection], state, rest)
-
-  # Case: rigid-flex
-  defp evaluate_pair(%Term{head: %{kind: :co}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-
-    do_bindings(
-      [:imitation, :projection],
-      %{state | pairs: [{r_id, l_id} | rest]},
-      rest
-    )
+  # Case: flex-rigid and rigid-flex. Imitation and projection are a choice,
+  # so unless the pair can be solved without one it waits until no pair is
+  # left that can be simplified.
+  defp evaluate_pair(%Term{head: %{kind: :fv}} = flex, %Term{} = rigid, state, rest) do
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, rest),
+         do: postpone(:flex_rigid, {flex.id, rigid.id}, state, rest)
   end
 
-  # Case: flex-bound
-  defp evaluate_pair(%Term{head: %{kind: :fv}}, %Term{head: %{kind: :bv}}, state, rest),
-    do: do_bindings([:projection], state, rest)
-
-  # Case: Bound-flex
-  defp evaluate_pair(%Term{head: %{kind: :bv}}, %Term{head: %{kind: :fv}}, state, rest) do
-    [{l_id, r_id} | _] = state.pairs
-    do_bindings([:projection], %{state | pairs: [{r_id, l_id} | rest]}, rest)
+  defp evaluate_pair(%Term{} = rigid, %Term{head: %{kind: :fv}} = flex, state, rest) do
+    with :stuck <- simplify_flex_rigid(flex, rigid, state, rest),
+         do: postpone(:flex_rigid, {flex.id, rigid.id}, state, rest)
   end
 
   # Rest cases: incompatible rigid heads etc.
@@ -441,77 +644,247 @@ defmodule ShotUn do
   # FURTHER HELPERS
   ##############################################################################
 
-  defp record_step_next(rule, next_pairs, state, note) do
+  # Records the step that led to `state` and returns the state with the id
+  # of the recorded node. The work list shown is the pairs still to simplify
+  # followed by the postponed flex-rigid pairs, the oldest first. `rule` and
+  # `note` may be thunks, which are only called when tracing is active.
+  defp record_step(rule, state, note) do
     new_id =
       Tracer.record(state.trace_id, fn ->
+        {_rigid, flex_rigid, flex_flex} = classify_postponed(state.postponed)
+
         %{
           kind: :step,
-          rule: rule,
-          pairs: Tracer.format_pairs(next_pairs),
+          rule: force(rule),
+          pairs: Tracer.format_pairs(state.pairs ++ Enum.reverse(flex_rigid)),
           substs: Tracer.format_substs(state.substs),
-          flex: Tracer.format_pairs(state.flex),
+          flex: Tracer.format_pairs(flex_flex),
           depth: state.depth,
-          note: note
+          note: force(note)
         }
       end)
 
-    {:next, %{state | pairs: next_pairs, trace_id: new_id}}
+    %{state | trace_id: new_id}
+  end
+
+  defp force(thunk) when is_function(thunk, 0), do: thunk.()
+  defp force(value), do: value
+
+  defp postpone(rule, {l_id, r_id} = pair, state, rest) do
+    new_state = %{state | pairs: rest, postponed: [pair | state.postponed]}
+
+    note = fn -> "deferred " <> Tracer.format_term(l_id) <> " =? " <> Tracer.format_term(r_id) end
+    {:next, record_step(rule, new_state, note)}
   end
 
   defp apply_substitution(new_subst, state, rest_pairs) do
-    updated_substs = Semantics.add_subst!(state.substs, new_subst)
-
-    updated_pairs =
-      Enum.map(rest_pairs, fn {l_id, r_id} ->
+    apply_to = fn pairs ->
+      Enum.map(pairs, fn {l_id, r_id} ->
         {Semantics.subst!(new_subst, l_id), Semantics.subst!(new_subst, r_id)}
       end)
-
-    {remaining_flex, migrated_pairs} =
-      Enum.reduce(state.flex, {[], []}, fn {l_id, r_id}, {flex_acc, pairs_acc} ->
-        new_l = Semantics.subst!(new_subst, l_id)
-        new_r = Semantics.subst!(new_subst, r_id)
-
-        l_head_kind = TF.get_term!(new_l).head.kind
-        r_head_kind = TF.get_term!(new_r).head.kind
-
-        if l_head_kind == :fv and r_head_kind == :fv do
-          {[{new_l, new_r} | flex_acc], pairs_acc}
-        else
-          {flex_acc, [{new_l, new_r} | pairs_acc]}
-        end
-      end)
+    end
 
     %{
       state
-      | substs: updated_substs,
-        pairs: migrated_pairs ++ updated_pairs,
-        flex: remaining_flex
+      | substs: Semantics.add_subst!(state.substs, new_subst),
+        pairs: apply_to.(rest_pairs),
+        postponed: apply_to.(state.postponed)
     }
   end
 
-  defp bind(var, right_term, state, rest_pairs) do
-    if var in right_term.fvars do
-      fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
-    else
-      new_subst = Substitution.new(var, right_term.id)
-      new_state = apply_substitution(new_subst, state, rest_pairs)
-      new_id = Tracer.record(state.trace_id, build_bind_attrs(new_state, new_subst))
-      {:next, %{new_state | trace_id: new_id}}
+  # What can be done with a flex-rigid pair without a choice: a step, or
+  # `:stuck` when only imitation and projection are left.
+  @spec simplify_flex_rigid(Term.t(), Term.t(), search_state(), [term_pair()]) ::
+          step_t() | :stuck
+  defp simplify_flex_rigid(%Term{head: var} = flex, rigid, state, rest) do
+    case eta_variable(flex) do
+      :error ->
+        check_bound_variables(flex, rigid, state)
+
+      {:ok, unused} ->
+        cond do
+          var not in rigid.fvars ->
+            eliminate(var, unused, flex, rigid, state, rest)
+
+          rigid_occurrence?(var, rigid) ->
+            fail(state, :occurs, "#{Formatter.format!(var)} occurs in target")
+
+          # The occurrence may be in an argument that a binding discards.
+          true ->
+            check_bound_variables(flex, rigid, state)
+        end
     end
   end
 
-  defp build_bind_attrs(new_state, new_subst) do
-    fn ->
-      %{
-        kind: :step,
-        rule: :bind,
-        pairs: Tracer.format_pairs(new_state.pairs),
-        substs: Tracer.format_substs(new_state.substs),
-        flex: Tracer.format_pairs(new_state.flex),
-        depth: new_state.depth,
-        note: Tracer.format_subst(new_subst)
-      }
+  # The flex side is the variable itself (in η-long form), and it does not
+  # occur in the rigid side: X = t is solved by binding X to t.
+  defp eliminate(var, 0, _flex, rigid, state, rest), do: bind(var, rigid.id, state, rest)
+
+  # λx̄ ȳ. X ȳ = λx̄ ȳ. t, where X does not use the binders x̄: if t does not
+  # depend on x̄ either, this is X = λȳ. t. Dependence is read off the
+  # syntax by opening both abstractions with fresh variables; if t depends
+  # on x̄, the pair is left to the general rules.
+  defp eliminate(_var, _unused, %Term{bvars: l_bvars}, %Term{bvars: r_bvars}, _state, _rest)
+       when length(l_bvars) != length(r_bvars),
+       do: :stuck
+
+  defp eliminate(var, unused, flex, rigid, state, rest) do
+    opened = Enum.map(flex.bvars, &Declaration.fresh_var(&1.type))
+    body_id = TF.fold_apply!(rigid.id, Enum.map(opened, &TF.make_term/1))
+    {dropped, kept} = Enum.split(opened, unused)
+    body_fvars = TF.get_term!(body_id).fvars
+
+    if Enum.any?(dropped, &(&1 in body_fvars)) do
+      check_bound_variables(flex, rigid, state)
+    else
+      binding_id = List.foldr(kept, body_id, &TF.make_abstr_term!(&2, &1))
+      bind(var, binding_id, state, rest)
     end
+  end
+
+  # λx̄. X s̄ = λx̄. h t̄ has no solution if the rigid side keeps, below rigid
+  # heads only, one of the x̄ that occurs nowhere in s̄: the binding of X is
+  # closed, so an instance of the flex side has no bound variable that its
+  # arguments do not have, and an occurrence below rigid heads is in every
+  # instance of the rigid side. Substitutions are applied to the pairs as
+  # they are made, so the arguments are read as they stand.
+  defp check_bound_variables(%Term{bvars: []}, _rigid, _state), do: :stuck
+
+  # Not η-long on both sides (possible with type variables): no claim.
+  defp check_bound_variables(%Term{bvars: l_bvars}, %Term{bvars: r_bvars}, _state)
+       when length(l_bvars) != length(r_bvars),
+       do: :stuck
+
+  defp check_bound_variables(%Term{bvars: bvars} = flex, rigid, state) do
+    all = (1 <<< length(bvars)) - 1
+    lacking = all &&& bnot(loose_mask(flex.args, all))
+
+    if lacking != 0 and keeps_any?(rigid, lacking),
+      do:
+        fail(
+          state,
+          :bvar_clash,
+          "the rigid side keeps a bound variable the flex side cannot have"
+        ),
+      else: :stuck
+  end
+
+  # The bound variables of the enclosing binders that occur in the terms, as
+  # a bit mask: bit i - 1 stands for the de Bruijn index i relative to these
+  # terms, and `all` has the bits of all enclosing binders. A term is looked
+  # at once for every number of binders above it (terms are shared), and
+  # the search ends when all of them are found.
+  @spec loose_mask([Term.term_id()], non_neg_integer()) :: non_neg_integer()
+  defp loose_mask(ids, all) do
+    {found, _seen} = collect_loose(ids, 0, all, {0, %{}})
+    found
+  end
+
+  defp collect_loose(ids, above, all, acc) do
+    Enum.reduce_while(ids, acc, fn id, {found, seen} = acc ->
+      cond do
+        found == all ->
+          {:halt, acc}
+
+        is_map_key(seen, {id, above}) ->
+          {:cont, acc}
+
+        true ->
+          %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
+          below = above + length(bvars)
+          found = found ||| (index_bit(head, below) &&& all)
+          {:cont, collect_loose(args, below, all, {found, Map.put(seen, {id, above}, true)})}
+      end
+    end)
+  end
+
+  # The bit of a bound-variable head whose de Bruijn index reaches beyond
+  # the `below` binders between it and the terms the search started from.
+  defp index_bit(%{kind: :bv, name: index}, below) when index > below,
+    do: 1 <<< (index - below - 1)
+
+  defp index_bit(_head, _below), do: 0
+
+  # Whether the rigid term has, below rigid heads only, one of its outer
+  # bound variables in the mask `lacking`. A free variable at a head ends
+  # the path.
+  @spec keeps_any?(Term.t(), pos_integer()) :: boolean()
+  defp keeps_any?(%Term{head: head, args: args}, lacking) do
+    (index_bit(head, 0) &&& lacking) != 0 or keeps_any_in?(args, 0, lacking, %{}) == true
+  end
+
+  # Returns `true`, or the `{term, binders above}` already searched.
+  defp keeps_any_in?([], _above, _lacking, seen), do: seen
+
+  defp keeps_any_in?([id | ids], above, lacking, seen) do
+    %Term{bvars: bvars, head: head, args: args} = TF.get_term!(id)
+    below = above + length(bvars)
+
+    cond do
+      head.kind == :fv or is_map_key(seen, {id, above}) ->
+        keeps_any_in?(ids, above, lacking, seen)
+
+      (index_bit(head, below) &&& lacking) != 0 ->
+        true
+
+      true ->
+        with seen when is_map(seen) <-
+               keeps_any_in?(args, below, lacking, Map.put(seen, {id, above}, true)),
+             do: keeps_any_in?(ids, above, lacking, seen)
+    end
+  end
+
+  # Whether the term is a variable in η-long form, possibly below binders it
+  # does not use: λx̄ ȳ. X ȳ, the head applied to exactly the innermost
+  # binders in their order. Returns the number of the binders x̄.
+  @spec eta_variable(Term.t()) :: {:ok, non_neg_integer()} | :error
+  defp eta_variable(%Term{head: %{kind: :fv}, args: args, bvars: bvars}) do
+    arity = length(args)
+    unused = length(bvars) - arity
+    innermost = Enum.to_list(arity..1//-1)
+
+    if unused >= 0 and Enum.map(args, &Fragment.outer_bvar_index/1) == innermost,
+      do: {:ok, unused},
+      else: :error
+  end
+
+  # Whether `var` occurs in the rigid term without arguments (as λx̄ ȳ. X ȳ)
+  # and below rigid heads only. An instance of the term then contains the
+  # instance of the variable as a proper part, so the two are not equal:
+  # X = f X has no solution. Below a variable, or applied, the occurrence
+  # proves nothing: X = f (F X) and X = λy. y (X (λz. a)) have solutions.
+  @spec rigid_occurrence?(Declaration.free_var_t(), Term.t()) :: boolean()
+  defp rigid_occurrence?(var, %Term{args: args}) do
+    {found?, _seen} = occurrence_in(args, var, %{})
+    found?
+  end
+
+  # `seen` holds the terms already searched: terms are shared, and whether
+  # a term is such an occurrence depends on the term alone.
+  defp occurrence_in([], _var, seen), do: {false, seen}
+
+  defp occurrence_in([id | ids], var, seen) do
+    %Term{head: head, args: args, fvars: fvars} = term = TF.get_term!(id)
+
+    cond do
+      is_map_key(seen, id) or var not in fvars ->
+        occurrence_in(ids, var, seen)
+
+      head.kind == :fv ->
+        if head == var and eta_variable(term) != :error,
+          do: {true, seen},
+          else: occurrence_in(ids, var, Map.put(seen, id, true))
+
+      true ->
+        with {false, seen} <- occurrence_in(args, var, Map.put(seen, id, true)),
+             do: occurrence_in(ids, var, seen)
+    end
+  end
+
+  defp bind(var, term_id, state, rest_pairs) do
+    new_subst = Substitution.new(var, term_id)
+    new_state = apply_substitution(new_subst, state, rest_pairs)
+    {:next, record_step(:bind, new_state, fn -> Tracer.format_subst(new_subst) end)}
   end
 
   defp fail(state, rule) do
@@ -524,55 +897,39 @@ defmodule ShotUn do
     :fail
   end
 
-  # Generates imitation/projection branches and returns them as a list of new
-  # states, each carrying its own trace_id pointing at the recorded child.
-  defp do_bindings(binding_types, state, rest_pairs) do
-    [{flex_id, rigid_id} | _] = state.pairs
-
+  # Branches on a flex-rigid pair: generates the imitation/projection
+  # bindings and returns one new state for each, carrying its own trace_id
+  # pointing at the recorded child.
+  defp branch({flex_id, rigid_id} = pair, state) do
     flex_head = TF.get_term!(flex_id).head
     rigid_head = TF.get_term!(rigid_id).head
 
+    binding_types = if rigid_head.kind == :co, do: [:imitation, :projection], else: [:projection]
     substs = Bindings.generic_binding(flex_head, rigid_head, binding_types)
 
-    case substs do
-      [] ->
+    cond do
+      substs == [] ->
         fail(state, :dead_end, "no #{Enum.join(binding_types, "/")} candidate matches goal type")
 
-      _ ->
-        new_branches =
-          Enum.map(
-            substs,
-            &build_binding_branch(&1, state, flex_id, rigid_id, rigid_head, rest_pairs)
-          )
+      state.depth == 0 ->
+        cut(state)
 
-        {:branch, new_branches}
+      true ->
+        {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
     end
   end
 
-  defp build_binding_branch(subst, state, flex_id, rigid_id, rigid_head, rest_pairs) do
+  defp build_binding_branch(subst, state, pair, rigid_head) do
     branch_state =
-      state
-      |> then(&apply_substitution(subst, &1, [{flex_id, rigid_id} | rest_pairs]))
+      subst
+      |> apply_substitution(state, [pair])
       |> Map.update!(:depth, &(&1 - 1))
 
-    new_id =
-      Tracer.record(state.trace_id, build_branch_attrs(branch_state, subst, rigid_head))
-
-    %{branch_state | trace_id: new_id}
-  end
-
-  defp build_branch_attrs(branch_state, subst, rigid_head) do
-    fn ->
-      %{
-        kind: :step,
-        rule: classify_binding(subst, rigid_head),
-        pairs: Tracer.format_pairs(branch_state.pairs),
-        substs: Tracer.format_substs(branch_state.substs),
-        flex: Tracer.format_pairs(branch_state.flex),
-        depth: branch_state.depth,
-        note: Tracer.format_subst(subst)
-      }
-    end
+    record_step(
+      fn -> classify_binding(subst, rigid_head) end,
+      branch_state,
+      fn -> Tracer.format_subst(subst) end
+    )
   end
 
   defp classify_binding(subst, rigid_head) do

@@ -54,6 +54,23 @@ defmodule ShotUn.TraceTest do
       assert Enum.all?(trace.root.children, &has_solution_leaf?/1)
     end
 
+    test "a postponed flex-rigid pair stays in the work list of the trace" do
+      x = TF.make_free_var_term("F", type_ii())
+      f = TF.make_const_term("f", type_ii())
+      a = TF.make_const_term("a", type_i())
+
+      {stream, trace} = ShotUn.unify({app(x, a), app(f, a)}, 10, vis: true)
+      assert length(Enum.to_list(stream)) == 2
+
+      [deferred] = trace.root.children
+      assert %Node{kind: :step, rule: :flex_rigid, pairs: [_pair], flex: []} = deferred
+      assert deferred.note =~ "deferred"
+
+      # The projection F = λz. z fails and is pruned from the trace.
+      assert [%Node{rule: :imitation}] = deferred.children
+      assert Mermaid.render(trace) =~ "flex-rigid"
+    end
+
     test "trace is empty (just root) when no solution exists within depth" do
       a = TF.make_const_term("a", type_i())
       b = TF.make_const_term("b", type_i())

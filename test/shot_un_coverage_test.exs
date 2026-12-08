@@ -30,18 +30,7 @@ defmodule ShotUnCoverageTest do
 
   test "enforces occurs-check for direct bindings" do
     x = TF.make_free_var_term("X", type_i())
-    x_head = TF.get_term!(x).head
-
-    right =
-      TF.memoize(%Term{
-        id: 0,
-        head: Declaration.new_const("c", type_i()),
-        args: [],
-        bvars: [],
-        type: type_i(),
-        fvars: [x_head],
-        max_num: 0
-      })
+    right = app(TF.make_const_term("f", type_ii()), x)
 
     assert [] == Enum.to_list(ShotUn.unify({x, right}, 3))
   end

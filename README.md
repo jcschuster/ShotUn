@@ -39,6 +39,19 @@ _projection_ bindings, while for others we might only be certain no solution
 exists after exhausting this infinite search space. Without a depth bound, there
 is hence no termination guarantee.
 
+`ShotUn.unify/3` searches up to a given depth and returns a lazy stream of
+pre-unifiers. `ShotUn.unify_deepening/2` runs the same search with a growing
+bound (6, 12, 24, …) and returns `{status, solutions}`: the status says whether
+the search was exhausted (`:complete`, so that an empty result means *not
+unifiable*), stopped at `:limit` solutions, gave up branches at `:max_depth`, or
+ran out of `:timeout`.
+
+Before the search branches on a _flex-rigid_ pair, everything that needs no
+choice is done: decomposition, bindings of a variable to a term it does not
+occur in, and clashes. Among the clashes are an occurrence of the variable on
+a rigid path (`X = f X`) and a bound variable that the rigid side keeps but the
+arguments of the flex head do not contain (`λx. F a = λx. f x`).
+
 ### Imitation and Projection Bindings
 
 When the algorithm encounters a _flex-rigid_ equation, it takes the form:
@@ -94,6 +107,7 @@ and routes it to the most specific fragment it falls into:
 
 ```elixir
 ShotUn.unify(pairs)                                  # depth-bounded pre-unification
+ShotUn.unify_deepening(pairs, limit: 1)              # growing depth bound, with a status
 ShotUn.unify(pairs, 10, strategy: :auto)             # auto-dispatch
 ShotUn.unify(pairs, 10, strategy: :pattern)          # force Miller patterns
 ShotUn.unify(pairs, 10, strategy: :matching)         # force second-order matching
