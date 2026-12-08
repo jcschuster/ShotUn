@@ -65,43 +65,30 @@ defmodule ShotUn.Internal do
   @doc """
   Returns `true` when two rigid bound-variable heads refer to the same
   binder slot in their respective terms (modulo independent renaming of
-  the surrounding lambdas).
+  the surrounding lambdas). The two terms are the sides of one pair, so
+  they have the same number of binders.
   """
   @spec same_bound_slot?(Term.t(), Declaration.bound_var_t(), Term.t(), Declaration.bound_var_t()) ::
           boolean()
   def same_bound_slot?(left_term, left_head, right_term, right_head) do
-    left_slot = bound_slot(left_term, left_head)
-    right_slot = bound_slot(right_term, right_head)
-
     left_head.type == right_head.type and
-      not is_nil(left_slot) and left_slot == right_slot
+      length(left_term.bvars) == length(right_term.bvars) and
+      bound_slot(left_term, left_head) == bound_slot(right_term, right_head)
   end
 
   @doc """
-  Computes the absolute slot of a bound-variable head inside a term's list
-  of `:bvars`. Returns `nil` when the head does not refer to any of the
-  term's own binders. Falls back to a `max_num`-based heuristic when the
-  head's de Bruijn index is ambiguous wrt the listed binders.
+  Computes the slot of a bound-variable head relative to a term's list of
+  `:bvars`: the position of its binder counted from the outermost one. A
+  head that refers to none of the term's own binders (a loose bound
+  variable) gets a negative slot.
+
+  A bound variable is identified by its de Bruijn index (`:name`), which
+  counts the binders between the occurrence and its binder from the inside.
+  The `:name` fields of the entries of `:bvars` are not consulted: after
+  `wrap_in_bvars/2` they are those of two independent abstractions and need
+  not be distinct.
   """
-  @spec bound_slot(Term.t(), Declaration.bound_var_t()) :: integer() | nil
-  def bound_slot(%Term{bvars: bvars, max_num: max_num}, %Declaration{name: name, type: type}) do
-    exact_index =
-      Enum.find_index(bvars, fn bv ->
-        bv.name == name and bv.type == type
-      end)
-
-    if exact_index do
-      exact_index
-    else
-      matching_by_type =
-        bvars
-        |> Enum.with_index()
-        |> Enum.filter(fn {bv, _idx} -> bv.type == type end)
-
-      case matching_by_type do
-        [{_bv, idx}] -> idx
-        _ -> max_num - name
-      end
-    end
-  end
+  @spec bound_slot(Term.t(), Declaration.bound_var_t()) :: integer()
+  def bound_slot(%Term{bvars: bvars}, %Declaration{kind: :bv, name: index}),
+    do: length(bvars) - index
 end

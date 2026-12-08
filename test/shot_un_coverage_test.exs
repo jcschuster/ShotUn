@@ -60,11 +60,15 @@ defmodule ShotUnCoverageTest do
   end
 
   test "decomposes compatible rigid bound heads and rejects mismatched arity" do
+    # Two distinct term records for the same (loose) bound variable.
     t1 = mk_bv_term(1, 3, type_i())
-    t2 = mk_bv_term(2, 4, type_i())
+    t2 = mk_bv_term(1, 4, type_i())
 
     assert [%UnifSolution{substitutions: [], flex_pairs: []}] =
              Enum.to_list(ShotUn.unify({t1, t2}, 3))
+
+    # Bound variables with different de Bruijn indices are different.
+    assert [] == Enum.to_list(ShotUn.unify({t1, mk_bv_term(2, 4, type_i())}, 3))
 
     a = TF.make_const_term("a", type_i())
     c = Declaration.new_const("h", Type.new(:i, [:i, :i]))
