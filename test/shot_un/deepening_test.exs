@@ -99,6 +99,27 @@ defmodule ShotUn.DeepeningTest do
       assert root.depth == 24
     end
 
+    test "a round that goes on from the states given up finds what a round started anew finds" do
+      # Without vis: true a round continues the states the round before gave
+      # up at its bound; with it, every round starts anew.
+      x = TF.make_free_var_term("F", type_ii())
+      y = TF.make_free_var_term("X", type_iii())
+      g = TF.make_const_term("g", type_iii())
+
+      problems = [
+        {{app(x, app(f(), a())), app(f(), app(x, a()))}, [first_depth: 2, limit: 7]},
+        {{app(x, a()), tower(f(), 9, a())}, [first_depth: 2]},
+        {[{app(y, [a(), b()]), app(g, [tower(f(), 3, b()), a()])}], [first_depth: 1]}
+      ]
+
+      for {problem, opts} <- problems do
+        {status, solutions} = ShotUn.unify_deepening(problem, opts)
+        {{^status, anew}, _trace} = ShotUn.unify_deepening(problem, [vis: true] ++ opts)
+        assert Enum.map(solutions, &to_string/1) == Enum.map(anew, &to_string/1)
+        assert solutions != []
+      end
+    end
+
     test "rejects unknown options" do
       assert_raise ArgumentError, fn -> ShotUn.unify_deepening({a(), a()}, depth: 3) end
     end
