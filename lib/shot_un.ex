@@ -104,6 +104,9 @@ defmodule ShotUn do
   # factor repeats less of the work of the rounds before; with 4 instead of 2
   # the complete searches of the benchmark take about half the time.
   @growth 4
+  # The number of states given up at a bound that a round keeps to continue
+  # from; beyond it the next round starts anew.
+  @resume_cap 20_000
 
   @doc """
   Solves a higher-order unification problem.
@@ -145,15 +148,16 @@ defmodule ShotUn do
 
   @doc """
   Pre-unification with a depth bound that grows: the search of `unify/3`
-  is run with the bounds #{@first_depth}, #{@growth * @first_depth}, #{@growth * @growth * @first_depth}, … until it ends without
-  having given up a branch at the bound, has found `:limit` solutions, runs
-  out of time, or has been run with `:max_depth`.
+  is run with the bounds #{@first_depth}, #{@growth * @first_depth},
+  #{@growth * @growth * @first_depth}, … until it ends without having given
+  up a branch at the bound, has found `:limit` solutions, runs out of time,
+  or has been run with `:max_depth`.
 
   A unifier that takes many bindings is found without a bound guessed for
   it, and one that takes few is found before the search goes deep
   elsewhere. A round goes on from the states the round before gave up at
-  its bound (with `vis: true`, and beyond 20 000 such states, it starts
-  anew); either way it is the search with its bound, and the solutions
+  its bound (with `vis: true`, and beyond #{@resume_cap} such states, it
+  starts anew); either way it is the search with its bound, and the solutions
   returned are those of the last round, in its order.
 
   Unlike `unify/3` this is eager and says how the search ended: it returns
@@ -389,10 +393,6 @@ defmodule ShotUn do
 
   defp with_trace({result, _trace, _record}, %{vis?: false}), do: result
   defp with_trace({result, trace, _record}, %{vis?: true}), do: {result, trace}
-
-  # The number of states given up at a bound that a round keeps to continue
-  # from; beyond it the next round starts anew.
-  @resume_cap 20_000
 
   # One search with the bound `depth`: its status, its solutions, under
   # `vis: true` its trace, and its record. The search with a larger bound

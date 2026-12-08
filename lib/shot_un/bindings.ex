@@ -29,9 +29,11 @@ defmodule ShotUn.Bindings do
   end
 
   @doc """
-  Whether `generic_binding/3` generates at least one binding: the imitation,
-  or a projection onto an argument whose type has the goal type of the
-  rigid head. No term is built.
+  Whether the flex head can take a binding of `binding_types`: the
+  imitation, if its goal type is that of the rigid head, or a projection
+  onto an argument whose type has the goal type of the rigid head. For a
+  well-typed flex-rigid pair this is whether `generic_binding/4` generates
+  one. No term is built.
   """
   @spec candidate?(Declaration.free_var_t(), Declaration.t(), [:imitation | :projection]) ::
           boolean()
