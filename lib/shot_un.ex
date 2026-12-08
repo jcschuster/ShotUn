@@ -920,24 +920,64 @@ defmodule ShotUn do
   # Branches on a flex-rigid pair: generates the imitation/projection
   # bindings and returns one new state for each, carrying its own trace_id
   # pointing at the recorded child.
+  #
+  # A projection onto an argument whose head is rigid (a constant, or a bound
+  # variable of the pair's binders) puts that head at the head of the flex
+  # side; if it is not the rigid head, the next step is a clash, so the
+  # projection is not generated. This is decided after the depth bound, so
+  # that a state at the bound is given up as before and not failed.
   defp branch({flex_id, rigid_id} = pair, state) do
-    flex_head = TF.get_term!(flex_id).head
-    rigid_head = TF.get_term!(rigid_id).head
+    flex = TF.get_term!(flex_id)
+    rigid = TF.get_term!(rigid_id)
+    rigid_head = rigid.head
 
     binding_types = if rigid_head.kind == :co, do: [:imitation, :projection], else: [:projection]
-    substs = Bindings.generic_binding(flex_head, rigid_head, binding_types)
 
     cond do
-      substs == [] ->
+      not Bindings.candidate?(flex.head, rigid_head, binding_types) ->
         fail(state, :dead_end, "no #{Enum.join(binding_types, "/")} candidate matches goal type")
 
       state.depth == 0 ->
         cut(state)
 
       true ->
-        {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
+        keep? = projection_filter(flex, rigid)
+
+        case Bindings.generic_binding(flex.head, rigid_head, binding_types, keep?) do
+          [] ->
+            fail(state, :rigid_clash, "every projection puts another rigid head in front")
+
+          substs ->
+            {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
+        end
     end
   end
+
+  # Whether a projection onto the argument at a position can avoid a clash
+  # with the rigid head: the argument's head is a variable, a bound variable
+  # of its own binders (applied to the new arguments, it reduces away), or
+  # the rigid head itself.
+  defp projection_filter(%Term{bvars: l_bvars}, %Term{bvars: r_bvars})
+       when length(l_bvars) != length(r_bvars),
+       do: fn _ -> true end
+
+  defp projection_filter(%Term{args: args}, %Term{head: rigid_head}) do
+    args = List.to_tuple(args)
+
+    fn i ->
+      %Term{head: head, bvars: bvars} = TF.get_term!(elem(args, i))
+
+      case head do
+        %{kind: :fv} -> true
+        %{kind: :bv, name: index} when index <= length(bvars) -> true
+        %{kind: :bv, name: index} -> same_bound?(rigid_head, index - length(bvars))
+        %{kind: :co} -> head == rigid_head
+      end
+    end
+  end
+
+  defp same_bound?(%{kind: :bv, name: index}, index), do: true
+  defp same_bound?(_rigid_head, _index), do: false
 
   defp build_binding_branch(subst, state, pair, rigid_head) do
     branch_state =

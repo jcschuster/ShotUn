@@ -233,6 +233,39 @@ defmodule ShotUn.SimplificationTest do
     end
   end
 
+  describe "projections" do
+    test "a projection onto an argument with another rigid head is not tried" do
+      # F a (G b) = g a a: the projection onto a gives a = g a a, a clash
+      # one step later; only the imitation and the projection onto G b are
+      # tried at the top.
+      x = TF.make_free_var_term("F", type_iii())
+      y = TF.make_free_var_term("G", type_ii())
+      pair = {app(x, [a(), app(y, b())]), app(g(), [a(), a()])}
+
+      ShotUn.Tracer.start()
+
+      try do
+        assert {:complete, solutions} = decide(pair)
+        assert_unifiers([pair], solutions)
+        tree = ShotUn.Tracer.collect(:pre_unification)
+        assert [deferred] = tree.root.children
+        assert length(deferred.children) == 2
+      after
+        ShotUn.Tracer.stop()
+      end
+    end
+
+    test "a projection onto an argument whose head is the rigid head is tried" do
+      # λh. F (h a) = λh. h a: F = λz. z, by a projection onto h a.
+      x = TF.make_free_var_term("F", type_ii())
+      left = lambda(type_ii(), fn h -> app(x, app(h, a())) end)
+      right = lambda(type_ii(), fn h -> app(h, a()) end)
+
+      assert {:complete, [_] = solutions} = decide({left, right})
+      assert_unifiers([{left, right}], solutions)
+    end
+  end
+
   describe "bound variables of the rigid side" do
     test "a flex-rigid pair fails when the rigid side keeps a bound variable the flex side cannot have" do
       x = TF.make_free_var_term("F", type_ii())
