@@ -201,6 +201,29 @@ defmodule ShotUn.SimplificationTest do
       assert {:complete, [%UnifSolution{flex_pairs: [_]}]} = decide(pair)
     end
 
+    test "a binding is completed by the bindings made after it" do
+      # X is bound to f Y first, Y to g a a afterwards: the solution binds
+      # X to f (g a a), and the trace shows the bindings in that form too.
+      x = TF.make_free_var_term("X", type_i())
+      y = TF.make_free_var_term("Y", type_i())
+      gaa = app(g(), [a(), a()])
+      fgaa = app(f(), gaa)
+      pairs = [{x, app(f(), y)}, {y, gaa}]
+
+      assert [%UnifSolution{substitutions: substs, flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify(pairs))
+
+      assert Enum.sort(Enum.map(substs, &{&1.fvar.name, &1.term_id})) ==
+               [{"X", fgaa}, {"Y", gaa}]
+
+      assert {{:complete, [_]}, trace} = ShotUn.unify_deepening(pairs, vis: true)
+      assert [%{substs: shown}] = solution_nodes(trace.root)
+      assert Enum.find(shown, &String.starts_with?(&1, "[X")) =~ "g"
+    end
+
+    defp solution_nodes(%{kind: :solution} = node), do: [node]
+    defp solution_nodes(%{children: children}), do: Enum.flat_map(children, &solution_nodes/1)
+
     test "flex-flex pairs are still deferred, not bound" do
       x = TF.make_free_var_term("X", type_i())
       y = TF.make_free_var_term("Y", type_i())

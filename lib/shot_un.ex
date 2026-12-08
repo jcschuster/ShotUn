@@ -425,10 +425,8 @@ defmodule ShotUn do
   end
 
   defp clean_solution(%{substitutions: substs, flex_pairs: flex}, initial_scope) do
-    normalized_substs =
-      for subst <- substs, MapSet.member?(initial_scope, subst.fvar) do
-        %{subst | term_id: Semantics.subst!(substs, subst.term_id)}
-      end
+    substs = resolve_substs(substs)
+    normalized_substs = Enum.filter(substs, &MapSet.member?(initial_scope, &1.fvar))
 
     normalized_flex =
       Enum.map(flex, fn {l_id, r_id} ->
@@ -436,6 +434,24 @@ defmodule ShotUn do
       end)
 
     %UnifSolution{substitutions: normalized_substs, flex_pairs: normalized_flex}
+  end
+
+  # The bindings of a state are kept as they were made, the latest first: a
+  # new binding is not applied to the earlier ones. The pairs have every
+  # binding applied as it is made, so a binding mentions no variable bound
+  # before it, and the earlier ones are completed by the later ones only when
+  # a solution (or a trace) needs them. Returns the same bindings in the same
+  # order, each with all later ones applied, so that none mentions a bound
+  # variable.
+  @spec resolve_substs([Substitution.t()]) :: [Substitution.t()]
+  defp resolve_substs(substs) do
+    {resolved, _later} =
+      List.foldl(substs, {[], []}, fn subst, {resolved, later} ->
+        subst = %{subst | term_id: Semantics.subst!(later, subst.term_id)}
+        {[subst | resolved], [subst | later]}
+      end)
+
+    Enum.reverse(resolved)
   end
 
   defp commit_solution(%UnifSolution{substitutions: substs, flex_pairs: flex}) do
@@ -546,7 +562,7 @@ defmodule ShotUn do
         %{
           kind: :solution,
           rule: :solved,
-          substs: Tracer.format_substs(substs),
+          substs: Tracer.format_substs(resolve_substs(substs)),
           flex: Tracer.format_pairs(flex_flex)
         }
       end)
@@ -661,7 +677,7 @@ defmodule ShotUn do
           kind: :step,
           rule: force(rule),
           pairs: Tracer.format_pairs(state.pairs ++ Enum.reverse(flex_rigid)),
-          substs: Tracer.format_substs(state.substs),
+          substs: Tracer.format_substs(resolve_substs(state.substs)),
           flex: Tracer.format_pairs(flex_flex),
           depth: state.depth,
           note: force(note)
@@ -690,7 +706,7 @@ defmodule ShotUn do
 
     %{
       state
-      | substs: Semantics.add_subst!(state.substs, new_subst),
+      | substs: [new_subst | state.substs],
         pairs: apply_to.(rest_pairs),
         postponed: apply_to.(state.postponed)
     }
