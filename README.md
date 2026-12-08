@@ -41,7 +41,7 @@ is hence no termination guarantee.
 
 `ShotUn.unify/3` searches up to a given depth and returns a lazy stream of
 pre-unifiers. `ShotUn.unify_deepening/2` runs the same search with a growing
-bound (6, 12, 24, …) and returns `{status, solutions}`: the status says whether
+bound (6, 24, 96, …) and returns `{status, solutions}`: the status says whether
 the search was exhausted (`:complete`, so that an empty result means *not
 unifiable*), stopped at `:limit` solutions, gave up branches at `:max_depth`, or
 ran out of `:timeout`.

@@ -87,6 +87,18 @@ defmodule ShotUn.DeepeningTest do
       assert root.kind == :start
     end
 
+    test "the bound grows by a factor of 4" do
+      # λx. f^5 a takes six bindings: more than the first bound 6 allows
+      # (a state at depth 0 yields no solution), so the second round finds it.
+      x = TF.make_free_var_term("F", type_ii())
+      problem = {app(x, a()), tower(f(), 5, a())}
+
+      assert {{:complete, [_, _]}, %ShotUn.Trace{root: root}} =
+               ShotUn.unify_deepening(problem, vis: true)
+
+      assert root.depth == 24
+    end
+
     test "rejects unknown options" do
       assert_raise ArgumentError, fn -> ShotUn.unify_deepening({a(), a()}, depth: 3) end
     end

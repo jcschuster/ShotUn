@@ -100,6 +100,10 @@ defmodule ShotUn do
 
   @first_depth 6
   @max_depth 4096
+  # The factor by which the bound grows from one round to the next. A larger
+  # factor repeats less of the work of the rounds before; with 4 instead of 2
+  # the complete searches of the benchmark take about half the time.
+  @growth 4
 
   @doc """
   Solves a higher-order unification problem.
@@ -141,7 +145,7 @@ defmodule ShotUn do
 
   @doc """
   Pre-unification with a depth bound that grows: the search of `unify/3`
-  is run with the bounds #{@first_depth}, #{2 * @first_depth}, #{4 * @first_depth}, … until it ends without
+  is run with the bounds #{@first_depth}, #{@growth * @first_depth}, #{@growth * @growth * @first_depth}, … until it ends without
   having given up a branch at the bound, has found `:limit` solutions, runs
   out of time, or has been run with `:max_depth`.
 
@@ -354,7 +358,7 @@ defmodule ShotUn do
 
     case round do
       {{:depth_exceeded, _solutions}, _trace} when depth < bounds.max_depth ->
-        deepen(term_pairs, min(max(2 * depth, 1), bounds.max_depth), round, bounds)
+        deepen(term_pairs, min(max(@growth * depth, 1), bounds.max_depth), round, bounds)
 
       {{:timed_out, solutions}, _trace} ->
         with_trace(more_solutions(before, solutions) || round, bounds)
