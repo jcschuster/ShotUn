@@ -1,7 +1,7 @@
 {
   "title": "ShotUn",
   "upload_type": "software",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "MIT",
   "description": "ShotUn implements higher-order unification for ShotDs terms: depth-bounded Huet pre-unification, Miller pattern unification and second-order matching, with an automatic strategy that selects the algorithm from the syntactic fragment of the problem. It is the unification component of the Shot higher-order theorem prover. Dual-licensed under MIT or Apache-2.0.",
   "creators": [
