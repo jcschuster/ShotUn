@@ -66,6 +66,40 @@ defmodule ShotUn.DeepeningTest do
       assert solutions != []
     end
 
+    test "returns at the time limit although single steps take long" do
+      # The unifiers λx. f^n x of F (f a) = f (F a) grow, and so do the
+      # steps of the search: before the search went on in a process of its
+      # own, it returned up to 70 ms after a limit of 100 ms.
+      x = TF.make_free_var_term("F", type_ii())
+      problem = {app(x, app(f(), a())), app(f(), app(x, a()))}
+
+      for timeout <- [50, 100, 300] do
+        {micros, {:timed_out, solutions}} =
+          :timer.tc(fn -> ShotUn.unify_deepening(problem, timeout: timeout) end)
+
+        assert solutions != []
+        assert div(micros, 1000) < timeout + 30
+      end
+    end
+
+    test "a search that goes on in a process of its own finds what it finds in the calling process" do
+      # Without a time limit the search stays in the calling process; with
+      # one it moves to a process of its own after 10 ms. This one takes
+      # longer than that.
+      x = TF.make_free_var_term("F", type_ii())
+      problem = {app(x, app(f(), a())), app(f(), app(x, a()))}
+
+      {micros, {:limit_reached, here}} =
+        :timer.tc(fn -> ShotUn.unify_deepening(problem, limit: 25) end)
+
+      assert micros > 10_000
+
+      assert {:limit_reached, there} = ShotUn.unify_deepening(problem, limit: 25, timeout: 60_000)
+      assert Enum.map(there, &to_string/1) == Enum.map(here, &to_string/1)
+      # The solutions are committed: they can be read in the calling process.
+      assert Enum.all?(there, fn s -> Enum.all?(s.substitutions, &TF.get_term!(&1.term_id)) end)
+    end
+
     test "a single round is the search of unify/3 with its status" do
       x = TF.make_free_var_term("X", type_iii())
       g = TF.make_const_term("g", type_iii())

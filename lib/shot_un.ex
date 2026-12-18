@@ -107,6 +107,9 @@ defmodule ShotUn do
   # The number of states given up at a bound that a round keeps to continue
   # from; beyond it the next round starts anew.
   @resume_cap 20_000
+  # How long a search with a time limit runs in the calling process before
+  # it goes on in a process of its own (see `hand_off/2`).
+  @in_process_ms 10
 
   @doc """
   Solves a higher-order unification problem.
@@ -171,7 +174,11 @@ defmodule ShotUn do
       Defaults to `:infinity`.
     * `:timeout` — milliseconds after which the search stops; it then
       returns the solutions of the round it was in or of the one before,
-      whichever are more. Defaults to `:infinity`.
+      whichever are more. Defaults to `:infinity`. The call returns at the
+      time limit also when a single step of the search takes long: a search
+      that has not ended after #{@in_process_ms} ms goes on in a process of
+      its own (linked to the caller, with the caller's `:max_heap_size`),
+      which is stopped at the time limit.
     * `:vis` — when `true`, returns `{{status, solutions}, trace}` with
       the trace of the last round.
 
@@ -198,17 +205,26 @@ defmodule ShotUn do
 
     max_depth = Keyword.fetch!(opts, :max_depth)
 
+    deadline = deadline(Keyword.fetch!(opts, :timeout))
+    vis? = Keyword.fetch!(opts, :vis)
+
     bounds = %{
       max_depth: max_depth,
       limit: Keyword.fetch!(opts, :limit),
-      deadline: deadline(Keyword.fetch!(opts, :timeout)),
-      vis?: Keyword.fetch!(opts, :vis)
+      deadline: deadline,
+      yield_at: yield_at(deadline, vis?),
+      report: nil,
+      round: nil,
+      vis?: vis?
     }
 
     TF.start_scratchpad()
 
     try do
-      deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds)
+      case deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds) do
+        {:yield, continuation} -> hand_off(continuation, bounds)
+        result -> result
+      end
     after
       TF.stop_scratchpad()
     end
@@ -363,16 +379,20 @@ defmodule ShotUn do
   defp deadline(:infinity), do: :infinity
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
-  defp expired?(:infinity), do: false
-  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
-
   # `before` is the round with the bound before `depth`, or `nil`. A round
   # is `{result, trace, record}`; `record` is `{bound, items}` with the
   # solutions and the states given up at the bound, in the order of the
   # search, or `nil` when the round cannot be continued.
+  # A round that has run out of the time it may take in the calling process
+  # (see `hand_off/2`) returns `{:yield, continuation}`.
   defp deepen(term_pairs, depth, before, bounds) do
-    round = bounded_round(term_pairs, depth, before, bounds)
+    case bounded_round(term_pairs, depth, before, bounds) do
+      {:yield, round_state} -> {:yield, {term_pairs, depth, before, round_state}}
+      round -> after_round(term_pairs, depth, before, round, bounds)
+    end
+  end
 
+  defp after_round(term_pairs, depth, before, round, bounds) do
     case round do
       {{:depth_exceeded, _solutions}, _trace, _record} when depth < bounds.max_depth ->
         deepen(term_pairs, min(max(@growth * depth, 1), bounds.max_depth), round, bounds)
@@ -408,9 +428,14 @@ defmodule ShotUn do
     try do
       {stack, pending, scope} = round_start(term_pairs, depth, before, vis?)
       record = if vis?, do: false, else: {0, []}
-      {result, record} = collect_solutions(stack, pending, scope, record, [], bounds)
 
-      {result, if(vis?, do: collect_trace()), kept_record(record, depth)}
+      case collect_solutions(stack, pending, scope, record, [], %{bounds | round: depth}) do
+        {:yield, _search} = yielded ->
+          yielded
+
+        {result, record} ->
+          {result, if(vis?, do: collect_trace()), kept_record(record, depth)}
+      end
     after
       if vis?, do: Tracer.stop()
     end
@@ -457,21 +482,174 @@ defmodule ShotUn do
 
   defp collect_solutions([], [{:solution, solution} | pending], scope, record, found, bounds) do
     record = add_solution(record, solution)
+    report(bounds, solution)
     collect_solutions([], pending, scope, record, [solution | found], bounds)
   end
 
   defp collect_solutions(stack, pending, scope, record, found, bounds) do
-    case explore_branch(stack, record, bounds.deadline) do
+    case explore_branch(stack, record, bounds) do
       {:solution, raw_solution, new_stack, record} ->
         solution = finish_solution(raw_solution, scope)
         record = add_solution(record, solution)
+        report(bounds, solution)
         collect_solutions(new_stack, pending, scope, record, [solution | found], bounds)
 
       {:done, record} ->
         collect_solutions([], pending, scope, record, found, bounds)
 
+      {:yield, stack, record} ->
+        {:yield, {stack, pending, scope, record, found}}
+
       :timeout ->
         {{:timed_out, Enum.reverse(found)}, nil}
+    end
+  end
+
+  ##############################################################################
+  # THE TIME LIMIT
+  ##############################################################################
+
+  # The time limit is checked before every step of the search, but a single
+  # step can take long: a binding applied to large terms, or a solution
+  # completed and committed. On problems whose terms grow during the search
+  # such a step took seconds and the search returned up to tens of seconds
+  # after the time limit. So a search with a time limit runs in the calling
+  # process only for its first `@in_process_ms` ms (most searches end before, and
+  # pay nothing for a process); then it goes on in a process of its own,
+  # which takes the scratchpad with it, and the calling process waits for it
+  # until the time limit. If the search has not ended by then, the process is
+  # stopped and the call returns, as a search that ran out of time does, the
+  # solutions of the round it was in or of the one before, whichever are
+  # more. The search itself is the same, so is its result when it ends in
+  # time. With `vis: true` the search stays in the calling process.
+  defp yield_at(:infinity, _vis?), do: :infinity
+  defp yield_at(_deadline, true), do: :infinity
+  defp yield_at(_deadline, false), do: System.monotonic_time(:millisecond) + @in_process_ms
+
+  @spec clock(:infinity | map()) :: :go | :yield | :timeout
+  defp clock(:infinity), do: :go
+  defp clock(%{deadline: :infinity, yield_at: :infinity}), do: :go
+
+  # An integer is less than any atom, so `:infinity` is never reached.
+  defp clock(%{deadline: deadline, yield_at: yield_at}) do
+    now = System.monotonic_time(:millisecond)
+
+    cond do
+      now >= deadline -> :timeout
+      now >= yield_at -> :yield
+      true -> :go
+    end
+  end
+
+  defp report(%{report: {pid, ref}, round: round}, solution),
+    do: send(pid, {ref, :found, round, solution})
+
+  defp report(_bounds, _solution), do: :ok
+
+  # Continues the search in a process of its own (see above).
+  defp hand_off(
+         {_term_pairs, depth, before, {_stack, _pending, _scope, _record, found}} = continuation,
+         bounds
+       ) do
+    caller = self()
+    ref = make_ref()
+    table = Process.get(:term_scratchpad)
+    {:max_heap_size, heap} = Process.info(caller, :max_heap_size)
+
+    {pid, monitor} =
+      Process.spawn(fn -> go_on(table, continuation, bounds, caller, ref) end, [
+        :link,
+        :monitor,
+        {:max_heap_size, heap}
+      ])
+
+    true = :ets.give_away(table, pid, ref)
+    Process.delete(:term_scratchpad)
+
+    # The solutions of each round so far, the latest round first, each list
+    # the latest solution first; a round started before the one handed over
+    # is known by its result.
+    rounds = [{depth, found} | earlier_round(before)]
+    await(pid, monitor, ref, rounds, bounds.deadline)
+  end
+
+  defp earlier_round({{_status, solutions}, _trace, _record}),
+    do: [{:before, Enum.reverse(solutions)}]
+
+  defp earlier_round(nil), do: []
+
+  defp go_on(table, {term_pairs, depth, before, search}, bounds, caller, ref) do
+    receive do
+      {:"ETS-TRANSFER", ^table, ^caller, ^ref} -> Process.put(:term_scratchpad, table)
+    end
+
+    bounds = %{bounds | yield_at: :infinity, report: {caller, ref}, round: depth}
+
+    message =
+      try do
+        {stack, pending, scope, record, found} = search
+        {result, record} = collect_solutions(stack, pending, scope, record, found, bounds)
+        round = {result, nil, kept_record(record, depth)}
+        {ref, :done, after_round(term_pairs, depth, before, round, bounds)}
+      catch
+        kind, reason -> {ref, :raise, kind, reason, __STACKTRACE__}
+      end
+
+    send(caller, message)
+  end
+
+  defp await(pid, monitor, ref, rounds, deadline) do
+    wait = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, :found, round, solution} ->
+        rounds =
+          case rounds do
+            [{^round, found} | earlier] -> [{round, [solution | found]} | earlier]
+            _ -> [{round, [solution]} | rounds]
+          end
+
+        await(pid, monitor, ref, rounds, deadline)
+
+      {^ref, :done, result} ->
+        Process.unlink(pid)
+        Process.demonitor(monitor, [:flush])
+        result
+
+      {^ref, :raise, kind, reason, stacktrace} ->
+        Process.unlink(pid)
+        Process.demonitor(monitor, [:flush])
+        :erlang.raise(kind, reason, stacktrace)
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    after
+      wait ->
+        Process.unlink(pid)
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        flush(ref)
+        timed_out(rounds)
+    end
+  end
+
+  defp timed_out([{_round, found} | earlier]) do
+    solutions =
+      case earlier do
+        [{_before, more} | _] when length(more) > length(found) -> more
+        _ -> found
+      end
+
+    {:timed_out, Enum.reverse(solutions)}
+  end
+
+  defp flush(ref) do
+    receive do
+      {^ref, :found, _, _} -> flush(ref)
+      {^ref, :done, _} -> flush(ref)
+      {^ref, :raise, _, _, _} -> flush(ref)
+    after
+      0 -> :ok
     end
   end
 
@@ -545,33 +723,41 @@ defmodule ShotUn do
   # `record` keeps the states given up at the depth bound (see `add_cut/2`);
   # without one, the end of the search means that there are no further
   # solutions.
-  @spec explore_branch([search_state()], record, :infinity | integer()) ::
+  # `clock` is `:infinity` or the bounds of `unify_deepening/2` (see
+  # `clock/1`).
+  @spec explore_branch([search_state()], record, :infinity | map()) ::
           {:solution, UnifSolution.t(), [search_state()], record}
           | {:done, record}
+          | {:yield, [search_state()], record}
           | :timeout
         when record: term()
-  defp explore_branch([], record, _deadline), do: {:done, record}
+  defp explore_branch([], record, _clock), do: {:done, record}
 
-  defp explore_branch([current | remaining], record, deadline) do
-    if expired?(deadline) do
-      :timeout
-    else
-      case step(current) do
-        :fail ->
-          explore_branch(remaining, record, deadline)
+  defp explore_branch([current | remaining] = stack, record, clock) do
+    case clock(clock) do
+      :timeout ->
+        :timeout
 
-        {:cut, state} ->
-          explore_branch(remaining, add_cut(record, state), deadline)
+      :yield ->
+        {:yield, stack, record}
 
-        {:solution, solution} ->
-          {:solution, solution, remaining, record}
+      :go ->
+        case step(current) do
+          :fail ->
+            explore_branch(remaining, record, clock)
 
-        {:branch, new_branches} ->
-          explore_branch(new_branches ++ remaining, record, deadline)
+          {:cut, state} ->
+            explore_branch(remaining, add_cut(record, state), clock)
 
-        {:next, updated_state} ->
-          explore_branch([updated_state | remaining], record, deadline)
-      end
+          {:solution, solution} ->
+            {:solution, solution, remaining, record}
+
+          {:branch, new_branches} ->
+            explore_branch(new_branches ++ remaining, record, clock)
+
+          {:next, updated_state} ->
+            explore_branch([updated_state | remaining], record, clock)
+        end
     end
   end
 
