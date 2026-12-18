@@ -100,10 +100,16 @@ defmodule ShotUn do
 
   @first_depth 6
   @max_depth 4096
-  # The factor by which the bound grows from one round to the next. A larger
-  # factor repeats less of the work of the rounds before; with 4 instead of 2
-  # the complete searches of the benchmark take about half the time.
-  @growth 4
+  # The factor by which the bound grows from one round to the next. Since a
+  # round goes on from the states the round before gave up (instead of
+  # starting anew), a larger factor no longer saves repeated work; it only
+  # decides how far the depth-first search goes down before the shallower
+  # tree is done. Neither factor is better on every problem: with 4, a
+  # unifier deep down in the first branches is found sooner (huet_lorentz_11,
+  # 12, hol4m_ho_00061 of HOUL); with 2, one in a shallow tree behind deep
+  # failing branches (gf_mul_004, gf_sumsq_02, huet_zhao_ex21). 2 is the
+  # factor of release 0.2.3.
+  @growth 2
   # The number of states given up at a bound that a round keeps to continue
   # from; beyond it the next round starts anew.
   @resume_cap 20_000

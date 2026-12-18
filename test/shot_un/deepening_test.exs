@@ -121,7 +121,7 @@ defmodule ShotUn.DeepeningTest do
       assert root.kind == :start
     end
 
-    test "the bound grows by a factor of 4" do
+    test "the bound grows by a factor of 2" do
       # λx. f^5 a takes six bindings: more than the first bound 6 allows
       # (a state at depth 0 yields no solution), so the second round finds it.
       x = TF.make_free_var_term("F", type_ii())
@@ -130,7 +130,7 @@ defmodule ShotUn.DeepeningTest do
       assert {{:complete, [_, _]}, %ShotUn.Trace{root: root}} =
                ShotUn.unify_deepening(problem, vis: true)
 
-      assert root.depth == 24
+      assert root.depth == 12
     end
 
     test "a round that goes on from the states given up finds what a round started anew finds" do
