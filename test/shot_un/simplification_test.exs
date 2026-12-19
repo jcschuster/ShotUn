@@ -201,12 +201,68 @@ defmodule ShotUn.SimplificationTest do
       assert {:complete, [%UnifSolution{flex_pairs: [_]}]} = decide(pair)
     end
 
+    test "a binding is completed by the bindings made after it" do
+      # X is bound to f Y first, Y to g a a afterwards: the solution binds
+      # X to f (g a a), and the trace shows the bindings in that form too.
+      x = TF.make_free_var_term("X", type_i())
+      y = TF.make_free_var_term("Y", type_i())
+      gaa = app(g(), [a(), a()])
+      fgaa = app(f(), gaa)
+      pairs = [{x, app(f(), y)}, {y, gaa}]
+
+      assert [%UnifSolution{substitutions: substs, flex_pairs: []}] =
+               Enum.to_list(ShotUn.unify(pairs))
+
+      assert Enum.sort(Enum.map(substs, &{&1.fvar.name, &1.term_id})) ==
+               [{"X", fgaa}, {"Y", gaa}]
+
+      assert {{:complete, [_]}, trace} = ShotUn.unify_deepening(pairs, vis: true)
+      assert [%{substs: shown}] = solution_nodes(trace.root)
+      assert Enum.find(shown, &String.starts_with?(&1, "[X")) =~ "g"
+    end
+
+    defp solution_nodes(%{kind: :solution} = node), do: [node]
+    defp solution_nodes(%{children: children}), do: Enum.flat_map(children, &solution_nodes/1)
+
     test "flex-flex pairs are still deferred, not bound" do
       x = TF.make_free_var_term("X", type_i())
       y = TF.make_free_var_term("Y", type_i())
 
       assert [%UnifSolution{substitutions: [], flex_pairs: [{^x, ^y}]}] =
                Enum.to_list(ShotUn.unify({x, y}))
+    end
+  end
+
+  describe "projections" do
+    test "a projection onto an argument with another rigid head is not tried" do
+      # F a (G b) = g a a: the projection onto a gives a = g a a, a clash
+      # one step later; only the imitation and the projection onto G b are
+      # tried at the top.
+      x = TF.make_free_var_term("F", type_iii())
+      y = TF.make_free_var_term("G", type_ii())
+      pair = {app(x, [a(), app(y, b())]), app(g(), [a(), a()])}
+
+      ShotUn.Tracer.start()
+
+      try do
+        assert {:complete, solutions} = decide(pair)
+        assert_unifiers([pair], solutions)
+        tree = ShotUn.Tracer.collect(:pre_unification)
+        assert [deferred] = tree.root.children
+        assert length(deferred.children) == 2
+      after
+        ShotUn.Tracer.stop()
+      end
+    end
+
+    test "a projection onto an argument whose head is the rigid head is tried" do
+      # λh. F (h a) = λh. h a: F = λz. z, by a projection onto h a.
+      x = TF.make_free_var_term("F", type_ii())
+      left = lambda(type_ii(), fn h -> app(x, app(h, a())) end)
+      right = lambda(type_ii(), fn h -> app(h, a()) end)
+
+      assert {:complete, [_] = solutions} = decide({left, right})
+      assert_unifiers([{left, right}], solutions)
     end
   end
 

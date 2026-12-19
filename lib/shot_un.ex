@@ -79,7 +79,7 @@ defmodule ShotUn do
          }
   @typep step_t ::
            :fail
-           | :cut
+           | {:cut, search_state()}
            | {:solution, UnifSolution.t()}
            | {:branch, [search_state()]}
            | {:next, search_state()}
@@ -100,6 +100,22 @@ defmodule ShotUn do
 
   @first_depth 6
   @max_depth 4096
+  # The factor by which the bound grows from one round to the next. Since a
+  # round goes on from the states the round before gave up (instead of
+  # starting anew), a larger factor no longer saves repeated work; it only
+  # decides how far the depth-first search goes down before the shallower
+  # tree is done. Neither factor is better on every problem: with 4, a
+  # unifier deep down in the first branches is found sooner (huet_lorentz_11,
+  # 12, hol4m_ho_00061 of HOUL); with 2, one in a shallow tree behind deep
+  # failing branches (gf_mul_004, gf_sumsq_02, huet_zhao_ex21). 2 is the
+  # factor of release 0.2.3.
+  @growth 2
+  # The number of states given up at a bound that a round keeps to continue
+  # from; beyond it the next round starts anew.
+  @resume_cap 20_000
+  # How long a search with a time limit runs in the calling process before
+  # it goes on in a process of its own (see `hand_off/2`).
+  @in_process_ms 10
 
   @doc """
   Solves a higher-order unification problem.
@@ -141,15 +157,17 @@ defmodule ShotUn do
 
   @doc """
   Pre-unification with a depth bound that grows: the search of `unify/3`
-  is run with the bounds #{@first_depth}, #{2 * @first_depth}, #{4 * @first_depth}, … until it ends without
-  having given up a branch at the bound, has found `:limit` solutions, runs
-  out of time, or has been run with `:max_depth`.
+  is run with the bounds #{@first_depth}, #{@growth * @first_depth},
+  #{@growth * @growth * @first_depth}, … until it ends without having given
+  up a branch at the bound, has found `:limit` solutions, runs out of time,
+  or has been run with `:max_depth`.
 
   A unifier that takes many bindings is found without a bound guessed for
   it, and one that takes few is found before the search goes deep
-  elsewhere. Each round starts anew; a round with a larger bound finds
-  what a smaller one found, so the solutions returned are those of the
-  last round, in its order.
+  elsewhere. A round goes on from the states the round before gave up at
+  its bound (with `vis: true`, and beyond #{@resume_cap} such states, it
+  starts anew); either way it is the search with its bound, and the solutions
+  returned are those of the last round, in its order.
 
   Unlike `unify/3` this is eager and says how the search ended: it returns
   `{status, solutions}`, see `t:status/0`. `opts` accepts:
@@ -162,7 +180,11 @@ defmodule ShotUn do
       Defaults to `:infinity`.
     * `:timeout` — milliseconds after which the search stops; it then
       returns the solutions of the round it was in or of the one before,
-      whichever are more. Defaults to `:infinity`.
+      whichever are more. Defaults to `:infinity`. The call returns at the
+      time limit also when a single step of the search takes long: a search
+      that has not ended after #{@in_process_ms} ms goes on in a process of
+      its own (linked to the caller, with the caller's `:max_heap_size`),
+      which is stopped at the time limit.
     * `:vis` — when `true`, returns `{{status, solutions}, trace}` with
       the trace of the last round.
 
@@ -189,14 +211,29 @@ defmodule ShotUn do
 
     max_depth = Keyword.fetch!(opts, :max_depth)
 
+    deadline = deadline(Keyword.fetch!(opts, :timeout))
+    vis? = Keyword.fetch!(opts, :vis)
+
     bounds = %{
       max_depth: max_depth,
       limit: Keyword.fetch!(opts, :limit),
-      deadline: deadline(Keyword.fetch!(opts, :timeout)),
-      vis?: Keyword.fetch!(opts, :vis)
+      deadline: deadline,
+      yield_at: yield_at(deadline, vis?),
+      report: nil,
+      round: nil,
+      vis?: vis?
     }
 
-    deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds)
+    TF.start_scratchpad()
+
+    try do
+      case deepen(term_pairs, min(Keyword.fetch!(opts, :first_depth), max_depth), nil, bounds) do
+        {:yield, continuation} -> hand_off(continuation, bounds)
+        result -> result
+      end
+    after
+      TF.stop_scratchpad()
+    end
   end
 
   @doc """
@@ -304,12 +341,7 @@ defmodule ShotUn do
   # a solution is restricted to these. `exact?` says whether the search has
   # to tell a branch given up at the depth bound from one that fails.
   defp initial_search(term_pairs, depth, exact?) do
-    initial_scope =
-      for {l_id, r_id} <- term_pairs,
-          id <- [l_id, r_id],
-          fvar <- TF.get_term!(id).fvars,
-          into: MapSet.new(),
-          do: fvar
+    initial_scope = initial_scope(term_pairs)
 
     root_id =
       Tracer.record(nil, fn ->
@@ -335,6 +367,14 @@ defmodule ShotUn do
     {[initial_state], initial_scope}
   end
 
+  defp initial_scope(term_pairs) do
+    for {l_id, r_id} <- term_pairs,
+        id <- [l_id, r_id],
+        fvar <- TF.get_term!(id).fvars,
+        into: MapSet.new(),
+        do: fvar
+  end
+
   defp finish_solution(raw_solution, scope),
     do: raw_solution |> clean_solution(scope) |> commit_solution()
 
@@ -345,18 +385,25 @@ defmodule ShotUn do
   defp deadline(:infinity), do: :infinity
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
-  defp expired?(:infinity), do: false
-  defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
-
-  # `before` is the round with the bound before `depth`, or `nil`.
+  # `before` is the round with the bound before `depth`, or `nil`. A round
+  # is `{result, trace, record}`; `record` is `{bound, items}` with the
+  # solutions and the states given up at the bound, in the order of the
+  # search, or `nil` when the round cannot be continued.
+  # A round that has run out of the time it may take in the calling process
+  # (see `hand_off/2`) returns `{:yield, continuation}`.
   defp deepen(term_pairs, depth, before, bounds) do
-    round = bounded_round(term_pairs, depth, bounds)
+    case bounded_round(term_pairs, depth, before, bounds) do
+      {:yield, round_state} -> {:yield, {term_pairs, depth, before, round_state}}
+      round -> after_round(term_pairs, depth, before, round, bounds)
+    end
+  end
 
+  defp after_round(term_pairs, depth, before, round, bounds) do
     case round do
-      {{:depth_exceeded, _solutions}, _trace} when depth < bounds.max_depth ->
-        deepen(term_pairs, min(max(2 * depth, 1), bounds.max_depth), round, bounds)
+      {{:depth_exceeded, _solutions}, _trace, _record} when depth < bounds.max_depth ->
+        deepen(term_pairs, min(max(@growth * depth, 1), bounds.max_depth), round, bounds)
 
-      {{:timed_out, solutions}, _trace} ->
+      {{:timed_out, solutions}, _trace, _record} ->
         with_trace(more_solutions(before, solutions) || round, bounds)
 
       _ended ->
@@ -364,67 +411,276 @@ defmodule ShotUn do
     end
   end
 
-  defp more_solutions({{_status, earlier}, trace}, solutions)
+  defp more_solutions({{_status, earlier}, trace, record}, solutions)
        when length(earlier) > length(solutions),
-       do: {{:timed_out, earlier}, trace}
+       do: {{:timed_out, earlier}, trace, record}
 
   defp more_solutions(_before, _solutions), do: nil
 
-  defp with_trace({result, _trace}, %{vis?: false}), do: result
-  defp with_trace(round, %{vis?: true}), do: round
+  defp with_trace({result, _trace, _record}, %{vis?: false}), do: result
+  defp with_trace({result, trace, _record}, %{vis?: true}), do: {result, trace}
 
-  # One search with the bound `depth`: its status, its solutions and, under
-  # `vis: true`, its trace.
-  defp bounded_round(term_pairs, depth, %{vis?: vis?} = bounds) do
+  # One search with the bound `depth`: its status, its solutions, under
+  # `vis: true` its trace, and its record. The search with a larger bound
+  # is the search with the smaller one in which each state given up at the
+  # bound goes on with the difference as its depth: in the same order, the
+  # solutions found before and the continued states give the solutions of
+  # the larger bound. So a round continues the record of the round before
+  # instead of starting anew; with `vis: true` it starts anew, for a trace
+  # of the whole round.
+  defp bounded_round(term_pairs, depth, before, %{vis?: vis?} = bounds) do
     if vis?, do: Tracer.start()
-    TF.start_scratchpad()
 
     try do
-      {stack, scope} = initial_search(term_pairs, depth, true)
-      result = collect_solutions(stack, scope, false, [], bounds)
-      {result, if(vis?, do: collect_trace())}
+      {stack, pending, scope} = round_start(term_pairs, depth, before, vis?)
+      record = if vis?, do: false, else: {0, []}
+
+      case collect_solutions(stack, pending, scope, record, [], %{bounds | round: depth}) do
+        {:yield, _search} = yielded ->
+          yielded
+
+        {result, record} ->
+          {result, if(vis?, do: collect_trace()), kept_record(record, depth)}
+      end
     after
-      TF.stop_scratchpad()
       if vis?, do: Tracer.stop()
     end
+  end
+
+  # The stack to start from, the solutions and states of the round before
+  # to go through, and the variables of the problem.
+  defp round_start(term_pairs, depth, {_result, _trace, {bound, items}}, false),
+    do: {[], resumed(items, depth - bound), initial_scope(term_pairs)}
+
+  defp round_start(term_pairs, depth, _before, _vis?) do
+    {stack, scope} = initial_search(term_pairs, depth, true)
+    {stack, [], scope}
+  end
+
+  defp kept_record({_cuts, items}, depth), do: {depth, Enum.reverse(items)}
+  defp kept_record(_record, _depth), do: nil
+
+  defp resumed(items, extra) do
+    Enum.map(items, fn
+      {:cut, state} -> {:cut, %{state | depth: state.depth + extra}}
+      solution -> solution
+    end)
   end
 
   defp collect_trace,
     do: :pre_unification |> Tracer.collect() |> ShotUn.Trace.prune_to_solutions()
 
-  # `cut?` says whether a branch was given up at the depth bound, `found`
-  # holds the solutions so far, the latest first.
-  defp collect_solutions([], _scope, false, found, _bounds),
-    do: {:complete, Enum.reverse(found)}
-
-  # Enough solutions end the search, whatever the last branch did: the next
-  # round would only find them again.
-  defp collect_solutions(_stack, _scope, _cut?, found, %{limit: limit})
+  # `pending` holds the solutions and states of the round before that are
+  # still to be gone through, `record` those of this round (see
+  # `add_cut/2`), `found` the solutions so far, the latest first. Returns
+  # the result and the record.
+  defp collect_solutions(_stack, _pending, _scope, record, found, %{limit: limit})
        when is_integer(limit) and length(found) >= limit,
-       do: {:limit_reached, Enum.reverse(found)}
+       do: {{:limit_reached, Enum.reverse(found)}, record}
 
-  defp collect_solutions([], _scope, true, found, _bounds),
-    do: {:depth_exceeded, Enum.reverse(found)}
+  defp collect_solutions([], [], _scope, record, found, _bounds) do
+    status = if cut?(record), do: :depth_exceeded, else: :complete
+    {{status, Enum.reverse(found)}, record}
+  end
 
-  defp collect_solutions(stack, scope, cut?, found, bounds) do
-    case explore_branch(stack, cut?, bounds.deadline) do
-      {:solution, raw_solution, new_stack, cut?} ->
-        found = [finish_solution(raw_solution, scope) | found]
-        collect_solutions(new_stack, scope, cut?, found, bounds)
+  defp collect_solutions([], [{:cut, state} | pending], scope, record, found, bounds),
+    do: collect_solutions([state], pending, scope, record, found, bounds)
 
-      {:done, cut?} ->
-        collect_solutions([], scope, cut?, found, bounds)
+  defp collect_solutions([], [{:solution, solution} | pending], scope, record, found, bounds) do
+    record = add_solution(record, solution)
+    report(bounds, solution)
+    collect_solutions([], pending, scope, record, [solution | found], bounds)
+  end
+
+  defp collect_solutions(stack, pending, scope, record, found, bounds) do
+    case explore_branch(stack, record, bounds) do
+      {:solution, raw_solution, new_stack, record} ->
+        solution = finish_solution(raw_solution, scope)
+        record = add_solution(record, solution)
+        report(bounds, solution)
+        collect_solutions(new_stack, pending, scope, record, [solution | found], bounds)
+
+      {:done, record} ->
+        collect_solutions([], pending, scope, record, found, bounds)
+
+      {:yield, stack, record} ->
+        {:yield, {stack, pending, scope, record, found}}
 
       :timeout ->
-        {:timed_out, Enum.reverse(found)}
+        {{:timed_out, Enum.reverse(found)}, nil}
     end
   end
 
-  defp clean_solution(%{substitutions: substs, flex_pairs: flex}, initial_scope) do
-    normalized_substs =
-      for subst <- substs, MapSet.member?(initial_scope, subst.fvar) do
-        %{subst | term_id: Semantics.subst!(substs, subst.term_id)}
+  ##############################################################################
+  # THE TIME LIMIT
+  ##############################################################################
+
+  # The time limit is checked before every step of the search, but a single
+  # step can take long: a binding applied to large terms, or a solution
+  # completed and committed. On problems whose terms grow during the search
+  # such a step took seconds and the search returned up to tens of seconds
+  # after the time limit. So a search with a time limit runs in the calling
+  # process only for its first `@in_process_ms` ms (most searches end before, and
+  # pay nothing for a process); then it goes on in a process of its own,
+  # which takes the scratchpad with it, and the calling process waits for it
+  # until the time limit. If the search has not ended by then, the process is
+  # stopped and the call returns, as a search that ran out of time does, the
+  # solutions of the round it was in or of the one before, whichever are
+  # more. The search itself is the same, so is its result when it ends in
+  # time. With `vis: true` the search stays in the calling process.
+  defp yield_at(:infinity, _vis?), do: :infinity
+  defp yield_at(_deadline, true), do: :infinity
+  defp yield_at(_deadline, false), do: System.monotonic_time(:millisecond) + @in_process_ms
+
+  @spec clock(:infinity | map()) :: :go | :yield | :timeout
+  defp clock(:infinity), do: :go
+  defp clock(%{deadline: :infinity, yield_at: :infinity}), do: :go
+
+  # An integer is less than any atom, so `:infinity` is never reached.
+  defp clock(%{deadline: deadline, yield_at: yield_at}) do
+    now = System.monotonic_time(:millisecond)
+
+    cond do
+      now >= deadline -> :timeout
+      now >= yield_at -> :yield
+      true -> :go
+    end
+  end
+
+  defp report(%{report: {pid, ref}, round: round}, solution),
+    do: send(pid, {ref, :found, round, solution})
+
+  defp report(_bounds, _solution), do: :ok
+
+  # Continues the search in a process of its own (see above).
+  defp hand_off(
+         {_term_pairs, depth, before, {_stack, _pending, _scope, _record, found}} = continuation,
+         bounds
+       ) do
+    caller = self()
+    ref = make_ref()
+    table = Process.get(:term_scratchpad)
+    {:max_heap_size, heap} = Process.info(caller, :max_heap_size)
+
+    {pid, monitor} =
+      Process.spawn(fn -> go_on(table, continuation, bounds, caller, ref) end, [
+        :link,
+        :monitor,
+        {:max_heap_size, heap}
+      ])
+
+    true = :ets.give_away(table, pid, ref)
+    Process.delete(:term_scratchpad)
+
+    # The solutions of each round so far, the latest round first, each list
+    # the latest solution first; a round started before the one handed over
+    # is known by its result.
+    rounds = [{depth, found} | earlier_round(before)]
+    await(pid, monitor, ref, rounds, bounds.deadline)
+  end
+
+  defp earlier_round({{_status, solutions}, _trace, _record}),
+    do: [{:before, Enum.reverse(solutions)}]
+
+  defp earlier_round(nil), do: []
+
+  defp go_on(table, {term_pairs, depth, before, search}, bounds, caller, ref) do
+    receive do
+      {:"ETS-TRANSFER", ^table, ^caller, ^ref} -> Process.put(:term_scratchpad, table)
+    end
+
+    bounds = %{bounds | yield_at: :infinity, report: {caller, ref}, round: depth}
+
+    message =
+      try do
+        {stack, pending, scope, record, found} = search
+        {result, record} = collect_solutions(stack, pending, scope, record, found, bounds)
+        round = {result, nil, kept_record(record, depth)}
+        {ref, :done, after_round(term_pairs, depth, before, round, bounds)}
+      catch
+        kind, reason -> {ref, :raise, kind, reason, __STACKTRACE__}
       end
+
+    send(caller, message)
+  end
+
+  defp await(pid, monitor, ref, rounds, deadline) do
+    wait = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, :found, round, solution} ->
+        rounds =
+          case rounds do
+            [{^round, found} | earlier] -> [{round, [solution | found]} | earlier]
+            _ -> [{round, [solution]} | rounds]
+          end
+
+        await(pid, monitor, ref, rounds, deadline)
+
+      {^ref, :done, result} ->
+        Process.unlink(pid)
+        Process.demonitor(monitor, [:flush])
+        result
+
+      {^ref, :raise, kind, reason, stacktrace} ->
+        Process.unlink(pid)
+        Process.demonitor(monitor, [:flush])
+        :erlang.raise(kind, reason, stacktrace)
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    after
+      wait ->
+        Process.unlink(pid)
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        flush(ref)
+        timed_out(rounds)
+    end
+  end
+
+  defp timed_out([{_round, found} | earlier]) do
+    solutions =
+      case earlier do
+        [{_before, more} | _] when length(more) > length(found) -> more
+        _ -> found
+      end
+
+    {:timed_out, Enum.reverse(solutions)}
+  end
+
+  defp flush(ref) do
+    receive do
+      {^ref, :found, _, _} -> flush(ref)
+      {^ref, :done, _} -> flush(ref)
+      {^ref, :raise, _, _, _} -> flush(ref)
+    after
+      0 -> :ok
+    end
+  end
+
+  # What the search keeps of the states given up at the depth bound: for
+  # the stream of `unify/3` whether there was one (a boolean); for a round
+  # of `unify_deepening/2` their number and, in the order of the search,
+  # the states and the solutions (`{count, items}`, the latest first), or
+  # `:overflow` beyond `@resume_cap` states.
+  defp add_cut(record, _state) when is_boolean(record), do: true
+
+  defp add_cut({cuts, items}, state) when cuts < @resume_cap,
+    do: {cuts + 1, [{:cut, state} | items]}
+
+  defp add_cut(_record, _state), do: :overflow
+
+  defp add_solution({cuts, items}, solution), do: {cuts, [{:solution, solution} | items]}
+  defp add_solution(record, _solution), do: record
+
+  defp cut?(record) when is_boolean(record), do: record
+  defp cut?({cuts, _items}), do: cuts > 0
+  defp cut?(:overflow), do: true
+
+  defp clean_solution(%{substitutions: substs, flex_pairs: flex}, initial_scope) do
+    substs = resolve_substs(substs)
+    normalized_substs = Enum.filter(substs, &MapSet.member?(initial_scope, &1.fvar))
 
     normalized_flex =
       Enum.map(flex, fn {l_id, r_id} ->
@@ -432,6 +688,24 @@ defmodule ShotUn do
       end)
 
     %UnifSolution{substitutions: normalized_substs, flex_pairs: normalized_flex}
+  end
+
+  # The bindings of a state are kept as they were made, the latest first: a
+  # new binding is not applied to the earlier ones. The pairs have every
+  # binding applied as it is made, so a binding mentions no variable bound
+  # before it, and the earlier ones are completed by the later ones only when
+  # a solution (or a trace) needs them. Returns the same bindings in the same
+  # order, each with all later ones applied, so that none mentions a bound
+  # variable.
+  @spec resolve_substs([Substitution.t()]) :: [Substitution.t()]
+  defp resolve_substs(substs) do
+    {resolved, _later} =
+      List.foldl(substs, {[], []}, fn subst, {resolved, later} ->
+        subst = %{subst | term_id: Semantics.subst!(later, subst.term_id)}
+        {[subst | resolved], [subst | later]}
+      end)
+
+    Enum.reverse(resolved)
   end
 
   defp commit_solution(%UnifSolution{substitutions: substs, flex_pairs: flex}) do
@@ -452,34 +726,44 @@ defmodule ShotUn do
   # MAIN UNIFICATION LOGIC
   ##############################################################################
 
-  # `cut?` records whether a branch was given up at the depth bound; without
-  # that, the end of the search means that there are no further solutions.
-  @spec explore_branch([search_state()], boolean(), :infinity | integer()) ::
-          {:solution, UnifSolution.t(), [search_state()], boolean()}
-          | {:done, boolean()}
+  # `record` keeps the states given up at the depth bound (see `add_cut/2`);
+  # without one, the end of the search means that there are no further
+  # solutions.
+  # `clock` is `:infinity` or the bounds of `unify_deepening/2` (see
+  # `clock/1`).
+  @spec explore_branch([search_state()], record, :infinity | map()) ::
+          {:solution, UnifSolution.t(), [search_state()], record}
+          | {:done, record}
+          | {:yield, [search_state()], record}
           | :timeout
-  defp explore_branch([], cut?, _deadline), do: {:done, cut?}
+        when record: term()
+  defp explore_branch([], record, _clock), do: {:done, record}
 
-  defp explore_branch([current | remaining], cut?, deadline) do
-    if expired?(deadline) do
-      :timeout
-    else
-      case step(current) do
-        :fail ->
-          explore_branch(remaining, cut?, deadline)
+  defp explore_branch([current | remaining] = stack, record, clock) do
+    case clock(clock) do
+      :timeout ->
+        :timeout
 
-        :cut ->
-          explore_branch(remaining, true, deadline)
+      :yield ->
+        {:yield, stack, record}
 
-        {:solution, solution} ->
-          {:solution, solution, remaining, cut?}
+      :go ->
+        case step(current) do
+          :fail ->
+            explore_branch(remaining, record, clock)
 
-        {:branch, new_branches} ->
-          explore_branch(new_branches ++ remaining, cut?, deadline)
+          {:cut, state} ->
+            explore_branch(remaining, add_cut(record, state), clock)
 
-        {:next, updated_state} ->
-          explore_branch([updated_state | remaining], cut?, deadline)
-      end
+          {:solution, solution} ->
+            {:solution, solution, remaining, record}
+
+          {:branch, new_branches} ->
+            explore_branch(new_branches ++ remaining, record, clock)
+
+          {:next, updated_state} ->
+            explore_branch([updated_state | remaining], record, clock)
+        end
     end
   end
 
@@ -502,7 +786,7 @@ defmodule ShotUn do
 
       {[], flex_rigid, _flex_flex} ->
         oldest = List.last(flex_rigid)
-        resume(oldest, %{state | postponed: List.delete(postponed, oldest)})
+        resume(oldest, %{state | postponed: List.delete(postponed, oldest)}, state)
 
       {rigid, _flex_rigid, _flex_flex} ->
         {:next, %{state | pairs: Enum.reverse(rigid), postponed: postponed -- rigid}}
@@ -523,7 +807,9 @@ defmodule ShotUn do
 
   # The bindings made since a flex-rigid pair was postponed may allow to
   # solve it without a choice; otherwise the search branches on it.
-  defp resume({l_id, r_id}, state) do
+  # `origin` is the state with the pair still postponed, to be given up at
+  # the depth bound.
+  defp resume({l_id, r_id}, state, origin) do
     {flex, rigid} =
       case TF.get_term!(l_id) do
         %Term{head: %{kind: :fv}} = left -> {left, TF.get_term!(r_id)}
@@ -531,7 +817,7 @@ defmodule ShotUn do
       end
 
     with :stuck <- simplify_flex_rigid(flex, rigid, state, []),
-         do: branch({flex.id, rigid.id}, state)
+         do: branch({flex.id, rigid.id}, state, origin)
   end
 
   defp solved(%{depth: 0} = state, _flex_flex), do: cut(state)
@@ -542,7 +828,7 @@ defmodule ShotUn do
         %{
           kind: :solution,
           rule: :solved,
-          substs: Tracer.format_substs(substs),
+          substs: Tracer.format_substs(resolve_substs(substs)),
           flex: Tracer.format_pairs(flex_flex)
         }
       end)
@@ -550,9 +836,11 @@ defmodule ShotUn do
     {:solution, %UnifSolution{substitutions: substs, flex_pairs: flex_flex}}
   end
 
-  defp cut(%{trace_id: parent}) do
+  # The state is given up at the depth bound; with a larger depth it is the
+  # state the search goes on from.
+  defp cut(%{trace_id: parent} = state) do
     _ = Tracer.record_fail(parent, :depth_exhausted)
-    :cut
+    {:cut, state}
   end
 
   # Splits the postponed pairs, under the bindings made so far, into those
@@ -657,7 +945,7 @@ defmodule ShotUn do
           kind: :step,
           rule: force(rule),
           pairs: Tracer.format_pairs(state.pairs ++ Enum.reverse(flex_rigid)),
-          substs: Tracer.format_substs(state.substs),
+          substs: Tracer.format_substs(resolve_substs(state.substs)),
           flex: Tracer.format_pairs(flex_flex),
           depth: state.depth,
           note: force(note)
@@ -686,7 +974,7 @@ defmodule ShotUn do
 
     %{
       state
-      | substs: Semantics.add_subst!(state.substs, new_subst),
+      | substs: [new_subst | state.substs],
         pairs: apply_to.(rest_pairs),
         postponed: apply_to.(state.postponed)
     }
@@ -900,24 +1188,64 @@ defmodule ShotUn do
   # Branches on a flex-rigid pair: generates the imitation/projection
   # bindings and returns one new state for each, carrying its own trace_id
   # pointing at the recorded child.
-  defp branch({flex_id, rigid_id} = pair, state) do
-    flex_head = TF.get_term!(flex_id).head
-    rigid_head = TF.get_term!(rigid_id).head
+  #
+  # A projection onto an argument whose head is rigid (a constant, or a bound
+  # variable of the pair's binders) puts that head at the head of the flex
+  # side; if it is not the rigid head, the next step is a clash, so the
+  # projection is not generated. This is decided after the depth bound, so
+  # that a state at the bound is given up as before and not failed.
+  defp branch({flex_id, rigid_id} = pair, state, origin) do
+    flex = TF.get_term!(flex_id)
+    rigid = TF.get_term!(rigid_id)
+    rigid_head = rigid.head
 
     binding_types = if rigid_head.kind == :co, do: [:imitation, :projection], else: [:projection]
-    substs = Bindings.generic_binding(flex_head, rigid_head, binding_types)
 
     cond do
-      substs == [] ->
+      not Bindings.candidate?(flex.head, rigid_head, binding_types) ->
         fail(state, :dead_end, "no #{Enum.join(binding_types, "/")} candidate matches goal type")
 
       state.depth == 0 ->
-        cut(state)
+        cut(origin)
 
       true ->
-        {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
+        keep? = projection_filter(flex, rigid)
+
+        case Bindings.generic_binding(flex.head, rigid_head, binding_types, keep?) do
+          [] ->
+            fail(state, :rigid_clash, "every projection puts another rigid head in front")
+
+          substs ->
+            {:branch, Enum.map(substs, &build_binding_branch(&1, state, pair, rigid_head))}
+        end
     end
   end
+
+  # Whether a projection onto the argument at a position can avoid a clash
+  # with the rigid head: the argument's head is a variable, a bound variable
+  # of its own binders (applied to the new arguments, it reduces away), or
+  # the rigid head itself.
+  defp projection_filter(%Term{bvars: l_bvars}, %Term{bvars: r_bvars})
+       when length(l_bvars) != length(r_bvars),
+       do: fn _ -> true end
+
+  defp projection_filter(%Term{args: args}, %Term{head: rigid_head}) do
+    args = List.to_tuple(args)
+
+    fn i ->
+      %Term{head: head, bvars: bvars} = TF.get_term!(elem(args, i))
+
+      case head do
+        %{kind: :fv} -> true
+        %{kind: :bv, name: index} when index <= length(bvars) -> true
+        %{kind: :bv, name: index} -> same_bound?(rigid_head, index - length(bvars))
+        %{kind: :co} -> head == rigid_head
+      end
+    end
+  end
+
+  defp same_bound?(%{kind: :bv, name: index}, index), do: true
+  defp same_bound?(_rigid_head, _index), do: false
 
   defp build_binding_branch(subst, state, pair, rigid_head) do
     branch_state =
