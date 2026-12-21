@@ -832,10 +832,11 @@ defmodule ShotUn.Pattern do
 
       %Term{} = body = TF.get_term!(body_id)
 
-      combined_bvars = bvar_decls ++ body.bvars
+      # Binder names are de Bruijn indices from the body (see
+      # `Internal.wrap_in_bvars/2`): the new ones come after the body's own.
+      combined_bvars = Internal.canonical_bvars(bvar_decls ++ body.bvars)
       new_type = Type.new(body.type, Enum.map(bvar_decls, & &1.type))
-      bvar_maxes = Enum.map(combined_bvars, & &1.name)
-      new_max = Enum.max([body.max_num | bvar_maxes], fn -> 0 end)
+      new_max = max(body.max_num, length(combined_bvars))
       new_tvars = collect_tvars(body.head, body.args, combined_bvars)
 
       new_term = %Term{
