@@ -30,6 +30,17 @@ defmodule ShotUn.Internal do
   Wraps the given term in additional outer lambda binders, prepending them
   to the term's existing `:bvars` field. Returns the original term ID when
   no new binders are needed.
+
+  Only the types of `new_bvars` are used. The binders of a term are named by
+  their de Bruijn index as seen from the body, `[n, …, 2, 1]` from the
+  outermost one inwards (this is how `ShotDs` builds abstractions), so the
+  new outer binders are renamed `n, …, k + 1`, where `k` is the number of the
+  term's own binders. Keeping their old names would give two binders the
+  same name (both sides of a decomposed pair have binders named from 1), and
+  `ShotDs` reads the names: `TF.primitive_term?/1`, and through it
+  `ShotDs.Parser.unparse!/1`, would take `λx y. L y y`, stored as
+  `λ[1, 1]. L 1 1`, for the η-expansion of `L`, and equal terms would not be
+  shared.
   """
   @spec wrap_in_bvars(Term.term_id(), [Declaration.bound_var_t()]) :: Term.term_id()
   def wrap_in_bvars(term_id, []), do: term_id
@@ -37,9 +48,8 @@ defmodule ShotUn.Internal do
   def wrap_in_bvars(term_id, new_bvars) do
     %Term{type: original_type} = term = TF.get_term!(term_id)
 
-    combined_bvars = new_bvars ++ term.bvars
-    bvar_maxes = Enum.map(combined_bvars, & &1.name)
-    new_max_num = Enum.max([term.max_num | bvar_maxes], fn -> 0 end)
+    combined_bvars = canonical_bvars(new_bvars ++ term.bvars)
+    new_max_num = max(term.max_num, length(combined_bvars))
 
     new_bvar_types = Enum.map(new_bvars, & &1.type)
     new_type = Type.new(original_type, new_bvar_types)
@@ -60,6 +70,16 @@ defmodule ShotUn.Internal do
     }
 
     TF.memoize(wrapped_term)
+  end
+
+  @doc """
+  Renames a list of binders, outermost first, to their de Bruijn indices as
+  seen from the body: `[n, …, 2, 1]`.
+  """
+  @spec canonical_bvars([Declaration.bound_var_t()]) :: [Declaration.bound_var_t()]
+  def canonical_bvars(bvars) do
+    n = length(bvars)
+    bvars |> Enum.with_index() |> Enum.map(fn {bv, i} -> %{bv | name: n - i} end)
   end
 
   @doc """
@@ -84,9 +104,7 @@ defmodule ShotUn.Internal do
 
   A bound variable is identified by its de Bruijn index (`:name`), which
   counts the binders between the occurrence and its binder from the inside.
-  The `:name` fields of the entries of `:bvars` are not consulted: after
-  `wrap_in_bvars/2` they are those of two independent abstractions and need
-  not be distinct.
+  The `:name` fields of the entries of `:bvars` are not consulted.
   """
   @spec bound_slot(Term.t(), Declaration.bound_var_t()) :: integer()
   def bound_slot(%Term{bvars: bvars}, %Declaration{kind: :bv, name: index}),
