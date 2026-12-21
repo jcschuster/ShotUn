@@ -13,8 +13,8 @@ authors:
     given-names: Johannes
     orcid: "https://orcid.org/0009-0003-5339-7216"
     affiliation: "Otto-Friedrich-Universität Bamberg, Germany"
-version: "0.2.3"
-date-released: "2026-12-14"
+version: "0.2.4"
+date-released: "2026-12-21"
 license: [MIT, Apache-2.0]
 repository-code: "https://github.com/jcschuster/ShotUn"
 url: "https://hexdocs.pm/shot_un"
